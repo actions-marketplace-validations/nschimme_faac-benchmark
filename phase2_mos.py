@@ -20,10 +20,17 @@
 import os
 import sys
 import json
+import math
+import hashlib
 import tempfile
 import concurrent.futures
 import subprocess
 import shutil
+import argparse
+
+import numpy as np
+
+from utils import wav_conv, get_aac_path, calculate_provenance_hash, get_cached_ref_wav
 
 try:
     import ffmpeg
@@ -31,166 +38,256 @@ except ImportError:
     ffmpeg = None
 
 try:
-    import visqol_py
-    from visqol_py import ViSQOLMode
-    HAS_VISQOL_PY = True
+    import soundfile as sf
+    import scipy.signal
 except ImportError:
-    HAS_VISQOL_PY = False
+    sf = None
+
+try:
+    import zimtohrli
+    HAS_ZIMTOHRLI = True
+except ImportError:
+    HAS_ZIMTOHRLI = False
+
+try:
+    from visqol import VisqolApi
+    HAS_VISQOL_PYTHON = True
+except ImportError:
+    HAS_VISQOL_PYTHON = False
 
 # Ensure the current directory is in the path for config import
 sys.path.append(os.path.dirname(os.path.abspath(__file__)))
 from config import SCENARIOS
 
-# Global paths for binary mode
-VISQOL_BIN = os.environ.get("VISQOL_BIN")
-MODEL_DIR = os.environ.get("VISQOL_MODEL_DIR")
+# Process-local storage for instances
+_process_zimtohrli_instances = {}
+_process_visqol_api_instances = {}
 
-def find_visqol_assets():
-    global VISQOL_BIN, MODEL_DIR
-
-    if not VISQOL_BIN:
-        VISQOL_BIN = shutil.which("visqol")
-
-    if not VISQOL_BIN:
-        # Check common location in Docker or build dirs
-        common_locs = ["/app/visqol/bazel-bin/visqol"]
-        for loc in common_locs:
-            if os.path.exists(loc):
-                VISQOL_BIN = loc
-                break
-
-    if VISQOL_BIN and not MODEL_DIR:
-        # Try to find model relative to binary
-        # Case 1: /app/visqol/bazel-bin/visqol -> /app/visqol/model
-        base_dir = os.path.dirname(VISQOL_BIN)
-        rel_model = os.path.abspath(os.path.join(base_dir, "..", "model"))
-        if os.path.exists(rel_model):
-            MODEL_DIR = rel_model
+def get_process_zimtohrli():
+    pid = os.getpid()
+    if pid not in _process_zimtohrli_instances:
+        if HAS_ZIMTOHRLI:
+            try:
+                _process_zimtohrli_instances[pid] = zimtohrli.Pyohrli()
+            except Exception as e:
+                print(f" Failed to initialize Zimtohrli: {e}")
+                _process_zimtohrli_instances[pid] = None
         else:
-            # Case 2: /usr/local/bin/visqol -> /usr/local/share/visqol/model?
-            # For now, check /app/visqol/model as a fallback
-            if os.path.exists("/app/visqol/model"):
-                MODEL_DIR = "/app/visqol/model"
+            _process_zimtohrli_instances[pid] = None
+    return _process_zimtohrli_instances[pid]
 
-# Initialize paths
-find_visqol_assets()
-
-# Process-local storage for ViSQOL instances (Python mode)
-_process_visqol_instances = {}
-
-def get_process_visqol(mode_str):
-    if not HAS_VISQOL_PY:
+def get_process_visqol_python(mode_str="speech"):
+    if not HAS_VISQOL_PYTHON:
         return None
-    if mode_str not in _process_visqol_instances:
+
+    if mode_str not in _process_visqol_api_instances:
         try:
-            mode = ViSQOLMode.SPEECH if mode_str == "speech" else ViSQOLMode.AUDIO
-            _process_visqol_instances[mode_str] = visqol_py.ViSQOL(mode=mode)
+            api = VisqolApi()
+            api.create(mode=mode_str)
+            _process_visqol_api_instances[mode_str] = api
         except Exception as e:
             print(f" Failed to initialize ViSQOL Python: {e}")
-            _process_visqol_instances[mode_str] = None
-    return _process_visqol_instances[mode_str]
+            _process_visqol_api_instances[mode_str] = None
+    return _process_visqol_api_instances[mode_str]
 
-def compute_single_mos(key, entry, aac_dir, external_data_dir, results_path):
+def run_visqol_python_batch(pending, aac_dir, external_data_dir, results_path, aac_files=None):
+    """
+    Attempts to process a batch of speech/16kHz samples using visqol-python's internal parallelization.
+    """
+    speech_items = []
+    for key, entry in pending.items():
+        info = get_sample_info(key, entry, aac_dir, external_data_dir, results_path, aac_files=aac_files)
+        if info and (info["cfg"]["mode"] == "speech" or info["cfg"]["rate"] == 16000):
+            speech_items.append((key, entry, info))
+
+    results = {}
+    if not speech_items:
+        return results
+
+    with tempfile.TemporaryDirectory() as batch_tmpdir:
+        print(f"  Batch processing {len(speech_items)} speech/16kHz samples with visqol-python...")
+        api = get_process_visqol_python("speech")
+        if not api:
+            print("    Failed to initialize VisqolApi for speech, skipping batch.")
+            return results
+
+        file_pairs = []
+        valid_keys = []
+        for key, entry, info in speech_items:
+            v_rate = info["v_rate"]
+            v_channels = info["v_channels"]
+            ref_input_path = info["ref_input_path"]
+            aac_path = info["aac_path"]
+
+            if aac_path and os.path.exists(ref_input_path):
+                v_ref = os.path.join(batch_tmpdir, f"{key}_ref.wav")
+                v_deg = os.path.join(batch_tmpdir, f"{key}_deg.wav")
+
+                if wav_conv(ref_input_path, v_ref, v_rate, v_channels) and \
+                   wav_conv(aac_path, v_deg, v_rate, v_channels):
+                    file_pairs.append((v_ref, v_deg))
+                    valid_keys.append(key)
+
+        if file_pairs:
+            try:
+                batch_results = api.measure_batch(file_pairs, parallel=True)
+                for key, result in zip(valid_keys, batch_results):
+                    if isinstance(result, Exception):
+                        print(f"    Error for {key} in batch: {result}")
+                    else:
+                        results[key] = (float(result.moslqo), "visqol-python")
+            except Exception as e:
+                print(f"    Batch execution failed for speech: {e}")
+
+    return results
+
+def get_sample_info(key, entry, aac_dir, external_data_dir, results_path, aac_files=None):
     scenario_name = entry.get("scenario")
     filename = entry.get("filename")
     cfg = SCENARIOS.get(scenario_name)
 
     if not cfg:
-        return key, None
+        return None
 
     data_subdir = "speech" if cfg["mode"] == "speech" else "audio"
     ref_input_path = os.path.join(external_data_dir, data_subdir, filename)
 
-    results_filename = os.path.basename(results_path)
-    precision_suffix = ""
-    if "_base.json" in results_filename:
-        precision_suffix = results_filename.replace("_base.json", "_base.aac")
-    elif "_cand.json" in results_filename:
-        precision_suffix = results_filename.replace("_cand.json", "_cand.aac")
+    aac_path = get_aac_path(key, aac_dir, results_path, aac_files=aac_files, entry=entry)
 
-    target_filename = f"{key}_{precision_suffix}"
-    aac_path = os.path.join(aac_dir, target_filename)
+    return {
+        "cfg": cfg,
+        "ref_input_path": ref_input_path,
+        "aac_path": aac_path,
+        "v_rate": cfg["visqol_rate"],
+        "v_channels": 1 if cfg["mode"] == "speech" else 2
+    }
 
-    if not os.path.exists(aac_path):
-        aac_files = [f for f in os.listdir(aac_dir) if f.startswith(key) and f.endswith(".aac")]
-        if not aac_files:
-            return key, None
-        aac_path = os.path.join(aac_dir, aac_files[0])
-
-    # FFmpeg read gate: verify the AAC file decodes without error
+def score_wav_pair(v_ref, v_deg, mode_str="audio", sample_rate=None):
+    """Score an already-converted ref/deg WAV pair.
+    Speech mode OR 16kHz sample rate automatically uses visqol-python;
+    all other audio uses Zimtohrli.
+    Returns (mos, backend_used); mos is None on failure."""
     try:
-        ffmpeg.input(aac_path).output('pipe:', format='s16le').run(
-            quiet=True, capture_stdout=True, capture_stderr=True)
+        sr = sample_rate
+        if sr is None and sf is not None:
+            try:
+                sr = sf.info(v_ref).samplerate
+            except Exception:
+                pass
+
+        use_speech = (mode_str == "speech") or (sr == 16000)
+
+        if use_speech:
+            if HAS_VISQOL_PYTHON:
+                api = get_process_visqol_python("speech")
+                if api:
+                    result = api.measure(v_ref, v_deg)
+                    return float(result.moslqo), "visqol-python"
+            print("  ERROR: visqol-python is required for speech/16kHz scoring but not available.")
+            return None, "visqol-python"
+
+        # Audio mode: use Zimtohrli
+        if HAS_ZIMTOHRLI:
+            z_engine = get_process_zimtohrli()
+            if z_engine:
+                ref_data, sr_r = sf.read(v_ref, dtype='float32', always_2d=True)
+                dec_data, sr_d = sf.read(v_deg, dtype='float32', always_2d=True)
+
+                ZIMT_RATE = 48000
+                if sr_r != ZIMT_RATE:
+                    g = math.gcd(ZIMT_RATE, sr_r)
+                    ref_data = scipy.signal.resample_poly(
+                        ref_data, ZIMT_RATE // g, sr_r // g, axis=0)
+                if sr_d != ZIMT_RATE:
+                    g = math.gcd(ZIMT_RATE, sr_d)
+                    dec_data = scipy.signal.resample_poly(
+                        dec_data, ZIMT_RATE // g, sr_d // g, axis=0)
+
+                r_mono = ref_data.mean(axis=1)
+                d_mono = dec_data.mean(axis=1)
+
+                n_search = min(len(r_mono), len(d_mono), ZIMT_RATE * 3)
+                r_norm = r_mono[:n_search] / (np.std(r_mono[:n_search]) + 1e-10)
+                d_norm = d_mono[:n_search] / (np.std(d_mono[:n_search]) + 1e-10)
+                corr = scipy.signal.correlate(r_norm, d_norm, mode='full')
+                lag = int(np.argmax(corr)) - (n_search - 1)
+
+                if lag < 0:
+                    dec_aligned = dec_data[-lag:]
+                    ref_aligned = ref_data[:len(ref_data) + lag]
+                elif lag > 0:
+                    ref_aligned = ref_data[lag:]
+                    dec_aligned = dec_data[:len(dec_data) - lag]
+                else:
+                    ref_aligned, dec_aligned = ref_data, dec_data
+
+                n = min(len(ref_aligned), len(dec_aligned))
+                num_channels = ref_aligned.shape[1]
+                per_channel_dist = [
+                    z_engine.distance(
+                        np.ascontiguousarray(ref_aligned[:n, ch], dtype=np.float32),
+                        np.ascontiguousarray(dec_aligned[:n, ch], dtype=np.float32)
+                    )
+                    for ch in range(num_channels)
+                ]
+                dist = math.sqrt(sum(d * d for d in per_channel_dist))
+                return float(zimtohrli.mos_from_zimtohrli(dist)), "zimtohrli"
+        print("  ERROR: zimtohrli is required for audio scoring but not available.")
+        return None, "zimtohrli"
+
     except Exception as e:
-        print(f"  FFmpeg decode gate failed for {key}: {e}")
-        return key, 1.0
+        print(f"  Error computing MOS: {e}")
+
+    return None, "none"
+
+
+def compute_single_mos(key, entry, aac_dir, external_data_dir, results_path, aac_files=None, ref_wav_cache_dir=None):
+    info = get_sample_info(key, entry, aac_dir, external_data_dir, results_path, aac_files=aac_files)
+    if not info or not info["aac_path"]:
+        return key, None, "none"
+
+    cfg = info["cfg"]
+    ref_input_path = info["ref_input_path"]
+    aac_path = info["aac_path"]
+    v_rate = info["v_rate"]
+    v_channels = info["v_channels"]
 
     with tempfile.TemporaryDirectory() as tmpdir:
-        v_ref = os.path.join(tmpdir, "vref.wav")
         v_deg = os.path.join(tmpdir, "vdeg.wav")
-        v_rate = cfg["visqol_rate"]
-        v_channels = 1 if cfg["mode"] == "speech" else 2
 
-        try:
-            # 1. Try Python Mode (visqol_py)
-            if HAS_VISQOL_PY:
-                if ffmpeg:
-                    ffmpeg.input(ref_input_path).output(
-                        v_ref, ar=v_rate, ac=v_channels, sample_fmt='s16').run(
-                        quiet=True, overwrite_output=True)
-                    ffmpeg.input(aac_path).output(
-                        v_deg, ar=v_rate, ac=v_channels, sample_fmt='s16').run(
-                        quiet=True, overwrite_output=True)
-                else:
-                    subprocess.run(['ffmpeg', '-i', ref_input_path, '-ar', str(v_rate), '-ac', str(v_channels), '-sample_fmt', 's16', v_ref],
-                                   check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-                    subprocess.run(['ffmpeg', '-i', aac_path, '-ar', str(v_rate), '-ac', str(v_channels), '-sample_fmt', 's16', v_deg],
-                                   check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        if ref_wav_cache_dir:
+            v_ref = get_cached_ref_wav(ref_wav_cache_dir, ref_input_path, v_rate, v_channels)
+        else:
+            v_ref = os.path.join(tmpdir, "vref.wav")
+            if not wav_conv(ref_input_path, v_ref, v_rate, v_channels):
+                v_ref = None
 
-                visqol = get_process_visqol(cfg["mode"])
-                if visqol:
-                    result = visqol.measure(v_ref, v_deg)
-                    return key, float(result.moslqo)
+        if not v_ref:
+            return key, None, "none"
 
-            # 2. Try Binary Mode
-            if VISQOL_BIN and os.path.exists(VISQOL_BIN):
-                # Ensure WAVs are generated if not already (though they should be from above if ffmpeg worked)
-                if not os.path.exists(v_ref):
-                    subprocess.run(['ffmpeg', '-i', ref_input_path, '-ar', str(v_rate), '-ac', str(v_channels), '-sample_fmt', 's16', v_ref],
-                                   check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-                    subprocess.run(['ffmpeg', '-i', aac_path, '-ar', str(v_rate), '-ac', str(v_channels), '-sample_fmt', 's16', v_deg],
-                                   check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        if not wav_conv(aac_path, v_deg, v_rate, v_channels):
+            print(f"  FFmpeg decode gate failed for {key}")
+            return key, 1.0, "none"
 
-                cmd = [VISQOL_BIN, "--reference_file", v_ref, "--degraded_file", v_deg]
-
-                if cfg["mode"] == "speech":
-                    cmd.append("--use_speech_mode")
-                    if MODEL_DIR:
-                        cmd.extend(["--similarity_to_quality_model", os.path.join(MODEL_DIR, "lattice_tcditugenmeetpackhref_ls2_nl60_lr12_bs2048_learn.005_ep2400_train1_7_raw.tflite")])
-                else:
-                    if MODEL_DIR:
-                        cmd.extend(["--similarity_to_quality_model", os.path.join(MODEL_DIR, "libsvm_nu_svr_model.txt")])
-
-                result = subprocess.run(cmd, capture_output=True, text=True, check=True)
-
-                for line in result.stdout.splitlines():
-                    if "MOS-LQO:" in line:
-                        mos = float(line.split()[-1])
-                        return key, mos
-
-        except Exception as e:
-            print(f"  Error computing MOS for {key}: {e}")
-
-    return key, None
+        mos, backend_used = score_wav_pair(v_ref, v_deg, cfg["mode"], sample_rate=cfg.get("rate"))
+        if mos is None and backend_used != "none":
+            print(f"  ERROR: backend '{backend_used}' failed for {key}")
+        return key, mos, backend_used
 
 def main():
-    if len(sys.argv) < 4:
-        print("Usage: python3 phase2_mos.py <results_json> <aac_dir> <external_data_dir>")
-        sys.exit(1)
+    parser = argparse.ArgumentParser(description="Perceptual MOS computation (Phase 2)")
+    parser.add_argument("results_json", help="Path to results JSON file")
+    parser.add_argument("aac_dir", help="Path to directory containing AAC files")
+    parser.add_argument("external_data_dir", help="Path to external data directory")
+    parser.add_argument("--faac-bin", help="Path to faac binary for provenance verification")
+    parser.add_argument("--lib-path", help="Path to libfaac.so for provenance verification")
+    parser.add_argument("--extra-args", help="Extra arguments string for provenance verification")
 
-    results_path = sys.argv[1]
-    aac_dir = sys.argv[2]
-    external_data_dir = sys.argv[3]
+    args = parser.parse_args()
+
+    results_path = args.results_json
+    aac_dir = args.aac_dir
+    external_data_dir = args.external_data_dir
 
     with open(results_path, 'r') as f:
         data = json.load(f)
@@ -199,27 +296,81 @@ def main():
     total = len(matrix)
     num_cpus = os.cpu_count() or 1
 
-    # Filter to entries that don't already have a MOS score
+    # Precompute AAC/M4A file list for performance
+    try:
+        aac_files = [f for f in os.listdir(aac_dir) if f.endswith((".m4a", ".mp4", ".aac"))]
+    except FileNotFoundError:
+        aac_files = []
+
+    # Provenance-aware caching: invalidate any cached MOS whose recorded
+    # provenance hash no longer matches the current binary/args/env/input, so a
+    # stale .aac can never be silently re-scored. Mutating entry["mos"]=None
+    # here makes the single `pending` comprehension below pick it up.
+    stale_count = 0
+    verify_provenance = args.faac_bin and args.lib_path
+    if verify_provenance:
+        for key, entry in matrix.items():
+            if entry.get("mos") is None:
+                continue
+            info = get_sample_info(key, entry, aac_dir, external_data_dir, results_path, aac_files)
+            if not info:
+                continue
+            expected_hash = calculate_provenance_hash(args.faac_bin, args.lib_path, args.extra_args, info["ref_input_path"])
+            if entry.get("prov_hash") != expected_hash:
+                print(f"!!! Provenance mismatch for {key}: expected {expected_hash}, "
+                      f"found {entry.get('prov_hash')}. The encoded .aac is STALE; refusing its MOS.")
+                entry["mos"] = None
+                stale_count += 1
+
+    if stale_count > 0:
+        print(f"Found {stale_count} stale entries with provenance mismatch.")
+
     pending = {key: entry for key, entry in matrix.items() if entry.get("mos") is None}
     skipped = total - len(pending)
     if skipped > 0:
-        print(f"Skipping {skipped} entries with existing MOS scores.")
+        print(f"Skipping {skipped} entries with valid existing MOS scores.")
 
-    mode_str = "Python" if HAS_VISQOL_PY else "Binary" if VISQOL_BIN else "Unknown"
-    print(f"Computing MOS for {len(pending)} samples using local ViSQOL ({mode_str}, {num_cpus} cores)...")
+    if not pending:
+        print("No pending MOS computations.")
+        return
 
-    with concurrent.futures.ProcessPoolExecutor(max_workers=num_cpus) as executor:
-        futures = {
-            executor.submit(compute_single_mos, key, entry, aac_dir, external_data_dir, results_path): key
-            for key, entry in pending.items()
-        }
+    mos_results = {}
 
-        for i, future in enumerate(concurrent.futures.as_completed(futures)):
-            key, mos = future.result()
-            if mos is not None:
-                matrix[key]["mos"] = mos
-            mos_str = f"{mos:.2f}" if mos is not None else "N/A"
-            print(f"  ({i+1}/{len(pending)}) {key}: {mos_str}")
+    if HAS_VISQOL_PYTHON:
+        batch_results = run_visqol_python_batch(pending, aac_dir, external_data_dir, results_path, aac_files)
+        mos_results.update(batch_results)
+        pending = {k: v for k, v in pending.items() if k not in mos_results}
+
+    still_pending = pending
+    if still_pending:
+        print(f"Computing MOS for {len(still_pending)} samples (Speech/16kHz -> visqol-python, Audio -> Zimtohrli, {num_cpus} cores)...")
+
+        with tempfile.TemporaryDirectory() as ref_wav_cache_dir, \
+             concurrent.futures.ProcessPoolExecutor(max_workers=num_cpus) as executor:
+            futures = {
+                executor.submit(compute_single_mos, key, entry, aac_dir, external_data_dir, results_path, aac_files, ref_wav_cache_dir): key
+                for key, entry in still_pending.items()
+            }
+
+            for i, future in enumerate(concurrent.futures.as_completed(futures)):
+                res = future.result()
+                if len(res) == 3:
+                    key, mos, backend_used = res
+                else:
+                    key, mos = res
+                    backend_used = "zimtohrli"
+                if mos is not None:
+                    mos_results[key] = (mos, backend_used)
+                mos_str = f"{mos:.2f}" if mos is not None else "N/A"
+                print(f"  ({i+1}/{len(still_pending)}) {key}: {mos_str}")
+
+    for key, item in mos_results.items():
+        if key in matrix:
+            if isinstance(item, tuple):
+                matrix[key]["mos"] = item[0]
+                matrix[key]["mos_backend"] = item[1]
+            else:
+                matrix[key]["mos"] = item
 
     with open(results_path, 'w') as f:
         json.dump(data, f, indent=2)

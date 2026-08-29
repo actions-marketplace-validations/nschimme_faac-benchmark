@@ -21,10 +21,6 @@ inputs:
     description: 'Skip perceptual quality (MOS) computation'
     required: false
     default: 'false'
-  visqol-image:
-    description: 'Docker image for ViSQOL. Defaults to ghcr.io/nschimme/faac-benchmark-visqol with a tag matching the current commit/hash.'
-    required: false
-    default: ''
   sha:
     description: 'Commit SHA to associate with these results. Defaults to github.sha.'
     required: false
@@ -38,12 +34,28 @@ inputs:
   exclude-tests:
     description: 'Comma-separated list of test filename globs to exclude'
     required: false
+  throughput-only:
+    description: 'Re-measure only throughput and merge into an existing output JSON. Use to refresh a cached baseline on the machine that will measure the candidate.'
+    required: false
+    default: 'false'
+  gate:
+    description: 'Use the fast fixed gate subset (config.GATE_CLIPS) instead of the full corpus'
+    required: false
+    default: 'false'
+  rate-control:
+    description: 'Rate control mode (abr or vbr)'
+    required: false
+    default: 'abr'
+  build-dir:
+    description: 'Meson build directory, for per-object sizes and toolchain identity'
+    required: false
+    default: ''
 
 runs:
   using: 'composite'
   steps:
     - name: Set up Python
-      uses: actions/setup-python@v6
+      uses: actions/setup-python@v7
       with:
         python-version: '3.12'
 
@@ -52,12 +64,41 @@ runs:
       run: |
         pip install -r ${{ github.action_path }}/requirements.txt
 
+    # hashFiles() only resolves paths under GITHUB_WORKSPACE, and action_path
+    # is outside it, so the expression form of this key evaluated to the empty
+    # string -- giving a constant key that could never invalidate. The cache
+    # then outlived every change to the generator, which is why signals added
+    # to it never appeared and the gate kept measuring an old dataset. Hash the
+    # file in a step, where the path is real.
+    - name: Fingerprint Dataset Generator
+      id: ds-key
+      shell: bash
+      run: |
+        # Hashed in Python, not `sha256sum | cut`, and with no fallback on
+        # failure. Both matter, and for the same reason.
+        #
+        # A pipeline reports its LAST command's status, and cut exits 0 on empty
+        # input -- so `h=$(sha256sum ... | cut) || h=unhashed` can never take its
+        # fallback. A missing hasher would leave h empty and the key would read
+        # "Linux-datasets-": the constant this step exists to eliminate,
+        # reintroduced silently. Python also removes the portability question,
+        # since setup-python above guarantees it and sha256sum is coreutils-only.
+        #
+        # No `|| default` here at all: a key that cannot be computed must fail
+        # the run loudly. Degrading to any fixed string rebuilds the same
+        # never-expiring cache, and the failure would again be invisible.
+        h=$(python3 -c \
+          'import hashlib,sys; print(hashlib.sha256(open(sys.argv[1],"rb").read()).hexdigest()[:16])' \
+          "${{ github.action_path }}/setup_datasets.py")
+        echo "hash=$h" >> $GITHUB_OUTPUT
+        echo "Dataset generator hash: $h"
+
     - name: Restore Datasets
       id: cache-datasets
-      uses: actions/cache/restore@v5
+      uses: actions/cache/restore@v6
       with:
         path: ${{ github.action_path }}/data/external
-        key: ${{ runner.os }}-datasets-${{ hashFiles(format('{0}/setup_datasets.py', github.action_path)) }}
+        key: ${{ runner.os }}-datasets-${{ steps.ds-key.outputs.hash }}
 
     - name: Setup Datasets
       if: steps.cache-datasets.outputs.cache-hit != 'true'
@@ -67,10 +108,10 @@ runs:
 
     - name: Save Datasets
       if: steps.cache-datasets.outputs.cache-hit != 'true'
-      uses: actions/cache/save@v5
+      uses: actions/cache/save@v6
       with:
         path: ${{ github.action_path }}/data/external
-        key: ${{ runner.os }}-datasets-${{ hashFiles(format('{0}/setup_datasets.py', github.action_path)) }}
+        key: ${{ runner.os }}-datasets-${{ steps.ds-key.outputs.hash }}
 
     - name: Run Benchmark
       shell: bash
@@ -80,10 +121,6 @@ runs:
         EXTRA_ARGS=""
         if [ "${{ inputs.skip-mos }}" == "true" ]; then
           EXTRA_ARGS="$EXTRA_ARGS --skip-mos"
-        fi
-
-        if [ -n "${{ inputs.visqol-image }}" ]; then
-          EXTRA_ARGS="$EXTRA_ARGS --visqol-image ${{ inputs.visqol-image }}"
         fi
 
         if [ -n "${{ inputs.sha }}" ]; then
@@ -101,7 +138,23 @@ runs:
         if [ -n "${{ inputs.exclude-tests }}" ]; then
           EXTRA_ARGS="$EXTRA_ARGS --exclude-tests ${{ inputs.exclude-tests }}"
         fi
-        
+
+        if [ "${{ inputs.gate }}" == "true" ]; then
+          EXTRA_ARGS="$EXTRA_ARGS --gate"
+        fi
+
+        if [ -n "${{ inputs.rate-control }}" ]; then
+          EXTRA_ARGS="$EXTRA_ARGS --rate-control ${{ inputs.rate-control }}"
+        fi
+
+        if [ "${{ inputs.throughput-only }}" == "true" ]; then
+          EXTRA_ARGS="$EXTRA_ARGS --throughput-only"
+        fi
+
+        if [ -n "${{ inputs.build-dir }}" ]; then
+          EXTRA_ARGS="$EXTRA_ARGS --build-dir ${{ inputs.build-dir }}"
+        fi
+
         python3 ${{ github.action_path }}/run_benchmark.py \
           "${{ inputs.faac-bin }}" \
           "${{ inputs.libfaac-so }}" \
