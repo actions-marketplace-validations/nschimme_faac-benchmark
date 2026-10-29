@@ -12,6 +12,8 @@ from helpers import REPO, write_wav
 
 sys.path.insert(0, REPO)
 
+from config import CORPORA
+
 SAMPLE_COUNT = 3
 
 
@@ -23,8 +25,9 @@ class TestE2EMock(unittest.TestCase):
     def setUp(self):
         self.test_dir = tempfile.mkdtemp(prefix="faac_e2e_")
         self.data_dir = os.path.join(self.test_dir, "data", "external")
-        for sub in ("speech", "audio", "throughput"):
-            os.makedirs(os.path.join(self.data_dir, sub), exist_ok=True)
+        for corpus in CORPORA.values():
+            os.makedirs(os.path.join(self.data_dir, corpus["dir"]), exist_ok=True)
+        os.makedirs(os.path.join(self.data_dir, "throughput"), exist_ok=True)
 
         self._create_corpus()
         self.faac_bin = self._create_dummy_faac()
@@ -38,9 +41,12 @@ class TestE2EMock(unittest.TestCase):
         shutil.rmtree(self.test_dir, ignore_errors=True)
 
     def _create_corpus(self):
-        for i in range(SAMPLE_COUNT):
-            write_wav(os.path.join(self.data_dir, "audio", f"sample_{i}.wav"), sr=48000, ch=2)
-            write_wav(os.path.join(self.data_dir, "speech", f"sample_{i}.wav"), sr=16000, ch=1)
+        # One fixture set per corpus, in that corpus's declared format, so a
+        # newly added corpus is covered without touching this test.
+        for corpus in CORPORA.values():
+            for i in range(SAMPLE_COUNT):
+                write_wav(os.path.join(self.data_dir, corpus["dir"], f"sample_{i}.wav"),
+                          sr=corpus["rate"], ch=corpus["channels"])
         # Minimal throughput stub (phase1 only checks existence)
         with open(os.path.join(self.data_dir, "throughput", "sine.wav"), "w") as f:
             f.write("mock")
@@ -83,25 +89,29 @@ class TestE2EMock(unittest.TestCase):
         base_json = os.path.join(self.results_dir, "test_base.json")
         r = self._run([
             sys.executable, "run_benchmark.py",
-            self.faac_bin, self.lib_path, "test", base_json,
-            "--scenarios", "16k_mono_16k", "--sha", "base_123", "--skip-mos",
+            "test", base_json,
+            "--encoder-bin", self.faac_bin, "--encoder-lib", self.lib_path,
+            "--decoder", "ffmpeg",
+            "--scenarios", "16k_mono_20k", "--sha", "base_123", "--skip-mos",
         ], check=True)
         with open(base_json) as f:
             return json.load(f), base_json
 
     def _assert_base_results(self, data: dict):
         self.assertEqual(data["sha"], "base_123")
-        self.assertTrue(any(k.startswith("16k_mono_16k_") for k in data["matrix"]),
-                        "expected 16k_mono_16k keys in base results")
-        self.assertFalse(any(k.startswith("16k_mono_40k_") for k in data["matrix"]),
-                         "16k_mono_40k should not appear in base results")
+        self.assertTrue(any(k.startswith("16k_mono_20k_") for k in data["matrix"]),
+                        "expected 16k_mono_20k keys in base results")
+        self.assertFalse(any(k.startswith("24k_mono_32k_") for k in data["matrix"]),
+                         "24k_mono_32k should not appear in base results")
 
     def _run_cand_benchmark(self) -> dict:
         cand_json = os.path.join(self.results_dir, "test_cand.json")
         self._run([
             sys.executable, "run_benchmark.py",
-            self.faac_bin, self.lib_path, "test", cand_json,
-            "--scenarios", "16k_mono_16k,16k_mono_40k,48k_stereo_128k",
+            "test", cand_json,
+            "--encoder-bin", self.faac_bin, "--encoder-lib", self.lib_path,
+            "--decoder", "ffmpeg",
+            "--scenarios", "16k_mono_20k,24k_mono_32k,44k1_stereo_128k",
             "--include-tests", "sample_0.wav,sample_1.wav",
             "--sha", "cand_456", "--skip-mos",
         ], check=True)
@@ -113,24 +123,26 @@ class TestE2EMock(unittest.TestCase):
         keys = list(data["matrix"])
         self.assertTrue(all("sample_0.wav" in k or "sample_1.wav" in k for k in keys),
                         "only sample_0 and sample_1 should appear (filter active)")
-        self.assertTrue(any("16k_mono_16k_" in k for k in keys), "16k_mono_16k scenario missing")
-        self.assertTrue(any("16k_mono_40k_" in k for k in keys), "16k_mono_40k scenario missing")
-        self.assertTrue(any("48k_stereo_128k_" in k for k in keys), "48k_stereo_128k scenario missing")
-        for mk in (k for k in keys if "48k_stereo_128k_" in k):
+        self.assertTrue(any("16k_mono_20k_" in k for k in keys), "16k_mono_20k scenario missing")
+        self.assertTrue(any("24k_mono_32k_" in k for k in keys), "24k_mono_32k scenario missing")
+        self.assertTrue(any("44k1_stereo_128k_" in k for k in keys), "44k1_stereo_128k scenario missing")
+        for mk in (k for k in keys if "44k1_stereo_128k_" in k):
             self.assertIn("ic_err", data["matrix"][mk],
                           f"Phase 3 ic_err missing for stereo key {mk}")
 
-    def _run_report(self) -> tuple[str, str]:
+    def _run_report(self) -> tuple[str, str, str]:
         report_md = os.path.join(self.test_dir, "report.md")
         summary_md = os.path.join(self.test_dir, "summary.md")
+        cases_md = os.path.join(self.test_dir, "cases.md")
         # compare_results.py exits 1 when regressions exist — that's expected here.
         self._run([
             sys.executable, "compare_results.py",
             self.results_dir, "--output", report_md, "--summary-output", summary_md,
+            "--cases-output", cases_md,
         ])
-        return report_md, summary_md
+        return report_md, summary_md, cases_md
 
-    def _assert_report(self, report_md: str, summary_md: str):
+    def _assert_report(self, report_md: str, summary_md: str, cases_md: str):
         with open(report_md) as f:
             content = f.read()
         self.assertIn("base_123", content)
@@ -139,11 +151,17 @@ class TestE2EMock(unittest.TestCase):
         self.assertIn("Bit-Exact", content)
         self.assertIn("Speed Δ", content)
         self.assertIn("Stereo Fid.", content)
+        self.assertIn("cases.md", content)
 
         with open(summary_md) as f:
             summary = f.read()
         self.assertIn("Regressions", summary)
-        self.assertTrue(any(x in summary for x in ("Throughput", "TP")), "Throughput/TP missing in summary")
+        self.assertTrue(any(x in summary for x in ("Throughput", "TP", "Performance")), "Throughput/TP/Performance missing in summary")
+        self.assertIn("Executive 3-Pillar Balance", summary)
+
+        with open(cases_md) as f:
+            cases = f.read()
+        self.assertIn("Individual Test Cases Report", cases)
 
     # ------------------------------------------------------------------
     # Test
@@ -159,8 +177,8 @@ class TestE2EMock(unittest.TestCase):
             self._assert_cand_results(cand_data)
 
         with self.subTest(step="report generation"):
-            report_md, summary_md = self._run_report()
-            self._assert_report(report_md, summary_md)
+            report_md, summary_md, cases_md = self._run_report()
+            self._assert_report(report_md, summary_md, cases_md)
 
 
 if __name__ == "__main__":

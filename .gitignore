@@ -7,17 +7,28 @@ env/
 venv/
 ENV/
 
+# Build artifacts & binaries
+*.o
+bin/
+build/
+*.so
+*.dylib
+*.a
+
 # Benchmark Assets
 results/
+output
 output/
 data/external/
 report.md
 summary.md
+cases.md
 leaderboard*.md
 comparison_results.json
 test_results/
 test_report.md
 /*.json
+!/duplicate_clips.json
 
 # OS
 .DS_Store

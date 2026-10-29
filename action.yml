@@ -4,15 +4,28 @@ inputs:
   faac-bin:
     description: 'Path to the faac binary'
     required: true
+  faad-bin:
+    description: 'Candidate faad binary for the decoder output gate'
+    required: false
+    default: ''
+  faad-ref-bin:
+    description: 'Baseline faad binary for the decoder output gate'
+    required: false
+    default: ''
   libfaac-so:
     description: 'Path to the libfaac.so library'
-    required: true
+    required: false
+    default: ''
   run-name:
     description: 'Identifier for this benchmark run'
     required: true
   output-json:
     description: 'Path where the result JSON should be saved'
     required: true
+  baseline-json:
+    description: 'Optional baseline result JSON for paired transient job diagnostics'
+    required: false
+    default: ''
   coverage:
     description: 'Percentage of dataset to cover (1-100)'
     required: false
@@ -64,6 +77,16 @@ runs:
       run: |
         pip install -r ${{ github.action_path }}/requirements.txt
 
+    # ffmpeg decodes and validates every encode; valgrind makes Throughput a
+    # Cachegrind instruction count rather than wall-clock time, which on a
+    # shared runner moves by a few percent between byte-identical builds.
+    # The benchmark scores with the FAAD3 built by the FAAC checkout.
+    - name: Install system dependencies
+      shell: bash
+      run: |
+        sudo apt-get update
+        sudo apt-get install -y ffmpeg valgrind
+
     # hashFiles() only resolves paths under GITHUB_WORKSPACE, and action_path
     # is outside it, so the expression form of this key evaluated to the empty
     # string -- giving a constant key that could never invalidate. The cache
@@ -88,8 +111,10 @@ runs:
         # the run loudly. Degrading to any fixed string rebuilds the same
         # never-expiring cache, and the failure would again be invisible.
         h=$(python3 -c \
-          'import hashlib,sys; print(hashlib.sha256(open(sys.argv[1],"rb").read()).hexdigest()[:16])' \
-          "${{ github.action_path }}/setup_datasets.py")
+          'import hashlib,sys; print(hashlib.sha256(b"".join(open(p,"rb").read() for p in sys.argv[1:])).hexdigest()[:16])' \
+          "${{ github.action_path }}/setup_datasets.py" \
+          "${{ github.action_path }}/config.py" \
+          "${{ github.action_path }}/duplicate_clips.json")
         echo "hash=$h" >> $GITHUB_OUTPUT
         echo "Dataset generator hash: $h"
 
@@ -155,10 +180,37 @@ runs:
           EXTRA_ARGS="$EXTRA_ARGS --build-dir ${{ inputs.build-dir }}"
         fi
 
+        DEC_ARGS=()
+        if [ -n "${{ inputs.faad-bin }}" ]; then
+          DEC_ARGS+=(--decoder-bin "${{ inputs.faad-bin }}")
+        fi
+        if [ -n "${{ inputs.faad-ref-bin }}" ]; then
+          DEC_ARGS+=(--decoder-ref-bin "${{ inputs.faad-ref-bin }}")
+        fi
+
+        ENC_LIB_ARG=""
+        if [ -n "${{ inputs.libfaac-so }}" ]; then
+          ENC_LIB_ARG="--encoder-lib ${{ inputs.libfaac-so }}"
+        fi
+
         python3 ${{ github.action_path }}/run_benchmark.py \
-          "${{ inputs.faac-bin }}" \
-          "${{ inputs.libfaac-so }}" \
           "${{ inputs.run-name }}" \
           "${{ inputs.output-json }}" \
+          --encoder-bin "${{ inputs.faac-bin }}" \
+          "${DEC_ARGS[@]}" \
+          $ENC_LIB_ARG \
           --coverage "${{ inputs.coverage }}" \
           $EXTRA_ARGS
+
+    - name: Output Job Summary
+      shell: bash
+      env:
+        PYTHONPATH: ${{ github.action_path }}
+      run: |
+        if [ -f "${{ inputs.output-json }}" ]; then
+          BASELINE_ARGS=()
+          if [ -n "${{ inputs.baseline-json }}" ]; then
+            BASELINE_ARGS+=(--baseline "${{ inputs.baseline-json }}")
+          fi
+          python3 ${{ github.action_path }}/render_job_summary.py "${{ inputs.output-json }}" --name "${{ inputs.run-name }}" "${BASELINE_ARGS[@]}" >> $GITHUB_STEP_SUMMARY
+        fi

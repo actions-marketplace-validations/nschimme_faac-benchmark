@@ -38,9 +38,10 @@
  ensure stereo changes do not silently degrade the image, and to detect when a
  change trades real stereo fidelity (higher is better) for a higher (monaural) MOS.
 
- This phase also computes attack-centroid-shift (see transient.py), a
- transient-fidelity diagnostic unrelated to the stereo image but folded in
- here rather than given its own phase: both metrics need the same
+ This phase also computes attack-centroid-shift and reference-selected
+ pre-echo measurements (see transient.py), transient-fidelity diagnostics
+ unrelated to the stereo image but folded in here rather than given their
+ own phase: all metrics need the same
  reference/decoded audio decoded once, and a fourth full decode pass over
  the matrix (after phase1 encode and phase2 MOS) would be pure added cost
  for no benefit. mono-mixed from the same decoded stereo WAVs this phase
@@ -58,39 +59,84 @@ import concurrent.futures
 import hashlib
 
 import numpy as np
+import soundfile as sf
 from scipy.signal import fftconvolve
 
 from config import SCENARIOS
-from utils import get_aac_path, wav_conv, get_cached_ref_wav
-from transient import attack_centroid_deltas
+from utils import (get_aac_path, wav_conv, get_cached_ref_wav, scenario_channels, corpus_dir,
+                   WorkerPool, start_orphan_watchdog, loudest_window_start)
+from transient import (PRE_ECHO_METRIC_VERSION, POST_ONSET_METRIC_VERSION, attack_centroid_deltas,
+                       has_current_post_onset, has_current_pre_echo, pre_echo_metrics)
+from codec_bench.decoders import get_decoder_instance, resolve_scoring_decoder
 
 # 48 kHz, 50 ms analysis frames.
 FRAME = 2400
 
 
-def decode_stereo(path, tmpdir, tag, rate=48000):
-    """Decode/transcode any audio file to 48 kHz 16-bit stereo wav."""
+def decode_audio(path, tmpdir, tag, rate=48000, channels=2, decoder=None):
+    """Decode/transcode any audio file to 48 kHz 16-bit wav with specified channels."""
     out = os.path.join(tmpdir, f"{tag}.wav")
-    if wav_conv(path, out, rate=rate, channels=2):
+    if not decoder or decoder.tool_id == "ffmpeg_aac" or tag == "ref":
+        if wav_conv(path, out, rate=rate, channels=channels):
+            return out
+        return None
+
+    requires_adts = getattr(decoder, "requires_adts", False)
+    bitstream_input = path
+    if requires_adts and path.lower().endswith((".m4a", ".mp4")):
+        temp_adts = os.path.join(tmpdir, f"{tag}_demux.aac")
+        cmd_demux = ["ffmpeg", "-y", "-i", path, "-c:a", "copy", temp_adts]
+        try:
+            res_demux = subprocess.run(cmd_demux, capture_output=True, text=True)
+            if res_demux.returncode == 0 and os.path.exists(temp_adts):
+                bitstream_input = temp_adts
+        except Exception:
+            pass
+
+    raw_dec_wav = os.path.join(tmpdir, f"{tag}_raw_dec.wav")
+    cmd_dec = decoder.get_decode_cmd(bitstream_input, raw_dec_wav)
+    try:
+        res_dec = subprocess.run(cmd_dec, capture_output=True, text=True, env=decoder.get_run_env() or None)
+        if res_dec.returncode == 0 and os.path.exists(raw_dec_wav):
+            if wav_conv(raw_dec_wav, out, rate=rate, channels=channels):
+                return out
+    except Exception:
+        pass
+
+    if wav_conv(path, out, rate=rate, channels=channels):
         return out
     return None
 
 
+def read_audio_channels(path):
+    try:
+        with wave.open(path, "rb") as w:
+            ch = w.getnchannels()
+            raw = w.readframes(w.getnframes())
+        if not raw:
+            return np.array([]).reshape(0, 1)
+        a = np.frombuffer(raw, dtype=np.int16).astype(np.float64)
+        if ch >= 1:
+            return a.reshape(-1, ch)
+        return a.reshape(-1, 1)
+    except Exception:
+        return np.array([]).reshape(0, 1)
+
+
 def read_stereo(path):
-    with wave.open(path, "rb") as w:
-        ch = w.getnchannels()
-        raw = w.readframes(w.getnframes())
-    a = np.frombuffer(raw, dtype=np.int16).astype(np.float64)
-    if ch >= 2:
-        a = a.reshape(-1, ch)
+    a = read_audio_channels(path)
+    if a.shape[1] >= 2:
         return a[:, 0], a[:, 1]
-    return a, a  # mono source: both channels identical
+    if a.shape[1] == 1:
+        return a[:, 0], a[:, 0]
+    return np.array([]), np.array([])
 
 
 def estimate_delay(ref, deg, win=50000, maxlag=4096):
     """Samples that `deg` lags `ref`, via cross-correlation of the left channel."""
-    r = ref[:win]
-    d = deg[:win + maxlag]
+    s = loudest_window_start(ref[:max(0, len(deg) - maxlag)], win)
+    r = ref[s:s + win]
+    d = deg[s:s + win + maxlag]
     if len(d) < len(r):
         return 0
     r = r - r.mean()
@@ -118,52 +164,97 @@ def coherence_vectorized(L, R, frame_size):
 
 
 def coherence_error(ref_path, deg_path):
-    """Mean per-frame |coherence(ref) - coherence(deg)|, time-aligned.
+    """Mean per-frame |coherence(ref) - coherence(deg)| across channel pairs, time-aligned.
     Note: Lower error is better. Reporting layers invert this to Fidelity (1.0 - error).
 
-    Returns None if the reference is mono (no stereo image to measure)."""
-    rL, rR = read_stereo(ref_path)
-    dL, dR = read_stereo(deg_path)
+    Returns None if the reference is mono (no inter-channel image to measure)."""
+    r_data = read_audio_channels(ref_path)
+    d_data = read_audio_channels(deg_path)
 
-    # Mono reference: nothing to measure.
-    if np.array_equal(rL, rR):
+    if len(r_data) == 0 or len(d_data) == 0:
         return None
 
-    lag = estimate_delay(rL, dL)
-    dL, dR = dL[lag:], dR[lag:]
-    m = min(len(rL), len(dL))
-    rL, rR, dL, dR = rL[:m], rR[:m], dL[:m], dR[:m]
+    ch = r_data.shape[1]
+    if ch < 2:
+        return None
 
-    ref_coh = coherence_vectorized(rL, rR, FRAME)
-    deg_coh = coherence_vectorized(dL, dR, FRAME)
+    # Mono reference (all channels identical): nothing to measure.
+    if all(np.array_equal(r_data[:, 0], r_data[:, i]) for i in range(1, ch)):
+        return None
 
-    if ref_coh.size > 0 and deg_coh.size > 0:
-        errs = np.abs(ref_coh - deg_coh)
+    lag = estimate_delay(r_data[:, 0], d_data[:, 0])
+    if lag > 0:
+        d_data = d_data[lag:, :]
+    elif lag < 0:
+        r_data = r_data[-lag:, :]
+
+    m = min(len(r_data), len(d_data))
+    if m == 0:
+        return None
+    r_data, d_data = r_data[:m, :], d_data[:m, :]
+
+    # Determine channel pairs (e.g. Front L/R and Surround Ls/Rs for 5.1 surround)
+    if ch >= 6:
+        pairs = [(0, 1), (4, 5)]
     else:
-        # Fallback for short clips: compute coherence over the whole available segment.
-        def simple_coherence(L, R):
-            den = np.sqrt(np.sum(L * L) * np.sum(R * R)) + 1e-9
-            return np.sum(L * R) / den
-        errs = np.array([abs(simple_coherence(rL, rR) - simple_coherence(dL, dR))])
+        pairs = [(0, 1)]
 
-    return float(np.mean(errs)) if errs.size > 0 else None
+    pair_errs = []
+    for c1, c2 in pairs:
+        if c1 < ch and c2 < ch:
+            rL, rR = r_data[:, c1], r_data[:, c2]
+            dL, dR = d_data[:, c1], d_data[:, c2]
+
+            ref_coh = coherence_vectorized(rL, rR, FRAME)
+            deg_coh = coherence_vectorized(dL, dR, FRAME)
+
+            if ref_coh.size > 0 and deg_coh.size > 0:
+                errs = np.abs(ref_coh - deg_coh)
+            else:
+                def simple_coherence(L, R):
+                    den = np.sqrt(np.sum(L * L) * np.sum(R * R)) + 1e-9
+                    return np.sum(L * R) / den
+                errs = np.array([abs(simple_coherence(rL, rR) - simple_coherence(dL, dR))])
+
+            if errs.size > 0:
+                pair_errs.append(float(np.mean(errs)))
+
+    return float(np.mean(pair_errs)) if pair_errs else None
+
+
+def reference_key(entry, external_data_dir):
+    """Identity of a row's reference WAV: (filename, channels, corpus directory).
+
+    Every clip exists under the same name in several corpora (48k, 44.1k, 32k),
+    each with different content, so the file name alone does not identify a
+    reference; a map keyed without the directory lets whichever corpus
+    finishes decoding last supply the reference for all of them."""
+    cfg = SCENARIOS.get(entry.get("scenario"), {})
+    return (entry.get("filename"), scenario_channels(cfg), corpus_dir(cfg, external_data_dir))
 
 
 def compute_single(key, aac_path, ref_wav_path, external_data_dir, ref_path=None,
-                    ref_cache_dir=None, want_ic=True, want_transient=True):
+                    ref_cache_dir=None, want_ic=True, want_transient=True, channels=2, decoder=None,
+                    want_pre_echo=True):
     with tempfile.TemporaryDirectory() as td:
         if ref_wav_path and os.path.exists(ref_wav_path):
             ref_wav = ref_wav_path
         elif ref_cache_dir and ref_path and os.path.exists(ref_path):
-            ref_wav = get_cached_ref_wav(ref_cache_dir, ref_path, 48000, 2)
+            ref_wav = get_cached_ref_wav(ref_cache_dir, ref_path, 48000, channels)
         else:
             if not ref_path or not os.path.exists(ref_path):
-                return key, None, None
-            ref_wav = decode_stereo(ref_path, td, "ref")
+                missing = ({"pre_echo_metric_version": PRE_ECHO_METRIC_VERSION,
+                            "post_onset_metric_version": POST_ONSET_METRIC_VERSION,
+                            "pre_echo_error": "reference WAV unavailable"} if want_pre_echo else None)
+                return key, None, None, missing
+            ref_wav = decode_audio(ref_path, td, "ref", channels=channels)
 
-        deg_wav = decode_stereo(aac_path, td, "deg")
+        deg_wav = decode_audio(aac_path, td, "deg", channels=channels, decoder=decoder)
         if not ref_wav or not deg_wav:
-            return key, None, None
+            missing = ({"pre_echo_metric_version": PRE_ECHO_METRIC_VERSION,
+                        "post_onset_metric_version": POST_ONSET_METRIC_VERSION,
+                        "pre_echo_error": "reference or decoded WAV unavailable"} if want_pre_echo else None)
+            return key, None, None, missing
 
         ic = None
         if want_ic:
@@ -175,29 +266,51 @@ def compute_single(key, aac_path, ref_wav_path, external_data_dir, ref_path=None
         centroid_ms = None
         if want_transient:
             try:
-                rL, rR = read_stereo(ref_wav)
-                dL, dR = read_stereo(deg_wav)
-                ref_mono = (rL + rR) / 2.0
-                dec_mono = (dL + dR) / 2.0
+                r_data = read_audio_channels(ref_wav)
+                d_data = read_audio_channels(deg_wav)
+                ref_mono = r_data.mean(axis=1) if len(r_data) > 0 else np.array([])
+                dec_mono = d_data.mean(axis=1) if len(d_data) > 0 else np.array([])
                 centroid_ms = attack_centroid_deltas(ref_mono, dec_mono, 48000)
             except Exception as e:
                 print(f"  attack-centroid-shift error for {key}: {e}")
 
-        return key, ic, centroid_ms
+        pre_echo = None
+        if want_pre_echo:
+            try:
+                r_data, r_sr = sf.read(ref_wav, dtype="float32", always_2d=True)
+                d_data, d_sr = sf.read(deg_wav, dtype="float32", always_2d=True)
+                if r_sr != d_sr:
+                    raise ValueError(f"reference/decode sample-rate mismatch: {r_sr} vs {d_sr}")
+                if r_data.shape[1] != d_data.shape[1]:
+                    raise ValueError(f"reference/decode channel mismatch: {r_data.shape[1]} vs {d_data.shape[1]}")
+                pre_echo = pre_echo_metrics(r_data, d_data, r_sr)
+                if not has_current_post_onset(pre_echo):
+                    raise ValueError("pre_echo_metrics returned an incomplete or stale result")
+            except Exception as e:
+                pre_echo = {"pre_echo_metric_version": PRE_ECHO_METRIC_VERSION,
+                            "post_onset_metric_version": POST_ONSET_METRIC_VERSION,
+                            "pre_echo_error": str(e)}
+
+        return key, ic, centroid_ms, pre_echo
 
 
 def main():
     parser = argparse.ArgumentParser(
         description="Stereo image fidelity (inter-channel coherence) and "
-                     "transient fidelity (attack-centroid-shift) — Phase 3")
+                     "transient fidelity (attack-centroid and pre-echo metrics) — Phase 3")
     parser.add_argument("results_json", help="Path to results JSON file")
     parser.add_argument("aac_dir", help="Path to directory containing AAC files")
     parser.add_argument("external_data_dir", help="Path to external data directory")
     parser.add_argument("--skip-stereo", action="store_true",
                         help="Skip inter-channel coherence (stereo image) scoring")
     parser.add_argument("--skip-transient", action="store_true",
-                        help="Skip attack-centroid-shift (transient fidelity) scoring")
+                        help="Skip attack-centroid-shift and pre-echo transient measurements")
+    parser.add_argument("--decoder", default="auto", help="Decoder type: auto (provided FAAD3 if given, else the merged FAAD3 build), ffmpeg, faad, fdkdec, helix, afconvert")
+    parser.add_argument("--decoder-bin", help="Path to decoder binary")
+    parser.add_argument("--decoder-lib", help="Path to decoder shared library override")
     args = parser.parse_args()
+
+    decoder_inst = resolve_scoring_decoder(args.decoder, args.decoder_bin, args.decoder_lib)[0]
 
     want_ic = not args.skip_stereo
     want_transient = not args.skip_transient
@@ -214,14 +327,17 @@ def main():
     except FileNotFoundError:
         aac_files = []
 
-    # Only non-speech scenarios, and only entries missing a metric this
+    # Only stereo scenarios, and only entries missing a metric this
     # invocation was asked to compute.
     def is_pending(v):
-        if SCENARIOS.get(v.get("scenario"), {}).get("mode") == "speech":
+        # Stereo image fidelity is undefined for mono content. Key off the
+        # corpus channel count, not the metric mode -- 24k_mono_* is mono
+        # content scored in audio mode.
+        if scenario_channels(SCENARIOS.get(v.get("scenario"), {})) < 2:
             return False
         if want_ic and v.get("ic_err") is None:
             return True
-        if want_transient and v.get("attack_centroid_ms") is None:
+        if want_transient and (v.get("attack_centroid_ms") is None or not has_current_post_onset(v)):
             return True
         return False
 
@@ -230,8 +346,12 @@ def main():
         print("No pending stereo/transient computations.")
         return
 
-    # Identify unique reference files for caching
-    unique_refs = sorted(list(set(v.get("filename") for v in pending.values())))
+    # Identify unique (filename, channels, corpus_dir) tuples for reference caching
+    unique_ref_tuples = sorted(list(set(
+        reference_key(v, args.external_data_dir)
+        for v in pending.values()
+        if v.get("filename")
+    )))
 
     num_cpus = os.cpu_count() or 1
     print(f"Computing stereo/transient fidelity for {len(pending)} samples "
@@ -250,45 +370,53 @@ def main():
 
     ic_results = {}
     centroid_results = {}
+    pre_echo_results = {}
     with tempfile.TemporaryDirectory() as ref_cache_dir:
         ref_wav_map = {}
-        if len(unique_refs) < len(resolved):
-            print(f"Pre-decoding {len(unique_refs)} unique reference files (parallel)...")
+        if len(unique_ref_tuples) < len(resolved):
+            print(f"Pre-decoding {len(unique_ref_tuples)} unique reference files (parallel)...")
             with concurrent.futures.ThreadPoolExecutor() as pool:
                 ref_futs = {}
-                for filename in unique_refs:
-                    ref_path = os.path.join(args.external_data_dir, "audio", filename)
+                for filename, chans, c_dir in unique_ref_tuples:
+                    ref_path = os.path.join(c_dir, filename)
                     if os.path.exists(ref_path):
-                        ref_futs[pool.submit(get_cached_ref_wav, ref_cache_dir, ref_path, 48000, 2)] = filename
+                        ref_futs[pool.submit(get_cached_ref_wav, ref_cache_dir, ref_path, 48000, chans)] = (filename, chans, c_dir)
                 for fut in concurrent.futures.as_completed(ref_futs):
-                    filename = ref_futs[fut]
+                    key_tuple = ref_futs[fut]
                     wav_path = fut.result()
                     if wav_path:
-                        ref_wav_map[filename] = wav_path
+                        ref_wav_map[key_tuple] = wav_path
 
-        with concurrent.futures.ProcessPoolExecutor(max_workers=num_cpus) as executor:
+        with WorkerPool(max_workers=num_cpus, initializer=start_orphan_watchdog) as executor:
             futures = {
                 executor.submit(
                     compute_single, k, aac_path,
-                    ref_wav_map.get(entry.get("filename")),
+                    ref_wav_map.get(reference_key(entry, args.external_data_dir)),
                     args.external_data_dir,
-                    os.path.join(args.external_data_dir, "audio", entry.get("filename", "")),
+                    os.path.join(corpus_dir(SCENARIOS.get(entry.get("scenario"), {}), args.external_data_dir), entry.get("filename", "")),
                     ref_cache_dir,
                     want_ic and entry.get("ic_err") is None,
                     want_transient and entry.get("attack_centroid_ms") is None,
+                    scenario_channels(SCENARIOS.get(entry.get("scenario"), {})),
+                    decoder_inst,
+                    want_transient and not has_current_post_onset(entry),
                 ): k
                 for k, (entry, aac_path) in resolved.items()
             }
             total = len(futures)
             for i, fut in enumerate(concurrent.futures.as_completed(futures)):
-                key, ic, centroid_ms = fut.result()
+                key, ic, centroid_ms, pre_echo = fut.result()
                 if ic is not None:
                     ic_results[key] = ic
                 if centroid_ms is not None:
                     centroid_results[key] = centroid_ms
+                if pre_echo is not None and not (
+                        has_current_pre_echo(matrix[key]) and "pre_echo_error" in pre_echo):
+                    pre_echo_results[key] = pre_echo
                 ic_str = f"{ic:.4f}" if ic is not None else "N/A"
                 n_onsets = len(centroid_ms) if centroid_ms is not None else "N/A"
-                print(f"  ({i+1}/{total}) {key}: ic_err={ic_str}  centroid_onsets={n_onsets}")
+                pre_n = len(pre_echo.get("pre_echo_db", [])) if isinstance(pre_echo, dict) else "N/A"
+                print(f"  ({i+1}/{total}) {key}: ic_err={ic_str}  centroid_onsets={n_onsets}  pre_echo_events={pre_n}")
 
     for key, ic in ic_results.items():
         if key in matrix:
@@ -296,6 +424,15 @@ def main():
     for key, centroid_ms in centroid_results.items():
         if key in matrix:
             matrix[key]["attack_centroid_ms"] = centroid_ms
+    for key, pre_echo in pre_echo_results.items():
+        if key in matrix:
+            if has_current_pre_echo(matrix[key]) and "pre_echo_error" in pre_echo:
+                continue
+            for field in ("pre_echo_db", "pre_echo_coverage", "pre_echo_metric_version",
+                          "pre_echo_lag_samples", "pre_echo_error",
+                          "post_onset_residual_db", "post_onset_metric_version"):
+                matrix[key].pop(field, None)
+            matrix[key].update(pre_echo)
 
     with open(args.results_json, "w") as f:
         json.dump(data, f, indent=2)

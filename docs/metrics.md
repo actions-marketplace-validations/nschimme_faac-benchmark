@@ -1,123 +1,184 @@
-# Metric Definitions
+# Metric Definitions & Audio Quality Assessment
 
-## Perceptual Quality (MOS)
+This document outlines the perceptual, acoustic, and efficiency metrics used to evaluate audio encoders.
 
-Computed in Phase 2 (`phase2_mos.py`). Phase 2 automatically selects the perceptual engine based on scenario mode and sample rate: **visqol-python** is used for speech scenarios and 16kHz audio, while **Zimtohrli** (`zimtohrli.Pyohrli()`) is used for all other audio scenarios, mapping psychoacoustic distance deterministically to a 1.0–5.0 MOS scale (`zimtohrli.mos_from_zimtohrli()`). Zimtohrli is particularly sensitive to transient preservation, temporal smearing, and pre-echo artifacts.
+## Perceptual Audio Quality (MOS)
 
-- **Scale**: 1.0 to 5.0 MOS scale (higher is better).
-- **Reported Delta**: **Avg MOS Δ** (candidate − base); positive indicates improvement.
-- **Significance**: $|\Delta| \le 0.01$ is treated as noise. $|\Delta| \ge 0.05$ represents a noticeable shift in perceptual quality.
+Perceptual quality is measured on a **1.0 to 5.0 Mean Opinion Score (MOS)** scale, reflecting objective human listening quality models:
+- **Speech Content**: Evaluated using **ViSQOL** (Virtual Speech Quality Objective Listener), optimized for speech intelligibility and telephony bandwidths. ViSQOL corpora are looped/trimmed to 5-10 s clips; Zimtohrli-scored corpora use the full original clips.
+- **Music & Full-Band Audio**: Evaluated using **Zimtohrli**, a psychoacoustic model sensitive to temporal smearing, transient preservation, pre-echo, and high-frequency distortion.
 
-## Stereo Fidelity (Inter-channel Coherence Fidelity)
+### Overall Ranking Floor: 1st Percentile MOS ($P_1$) / 99% Floor MOS
+- **1st Percentile MOS ($P_1$)**: The score threshold that **99% of tested audio clips equal or exceed**.
+- **Why $P_1$ beats Worst MOS**: Absolute Minimum/Worst MOS is a single-sample metric ($N=1$) vulnerable to anomalous test sample artifacts or single-file flukes. $P_1$ filters out single-file outliers while accurately measuring the encoder's true quality floor on difficult audio.
 
-From phase 3 (`phase3_stereo.py`). MOS is monaural and cannot see stereo-image
-damage; this metric tracks inter-channel coherence fidelity.
+### Interpretation Guide
+- **Scale**: 1.0 (Bad) to 5.0 (Imperceptible / Transparent).
+- **Score Delta ($\Delta \text{MOS}$)**: $\text{Candidate Score} - \text{Baseline Score}$. Positive values indicate quality gains.
+- **Perceptual Significance**:
+  - $|\Delta| \le 0.01$: Inaudible / measurement noise.
+  - $|\Delta| \ge 0.05$: Noticeable quality shift in listening tests.
 
-- **Fidelity**: $1.0 - \text{Error}$, where Error is the deviation from the reference stereo image. $1.0$ means the stereo image is perfectly preserved.
-- **Leaderboard**: Reports the raw fidelity value (**higher is truer**).
-- **A/B Report**: Reports the signed delta where **positive = candidate improved the fidelity (truer stereo image)**.
+---
 
-## Transient Fidelity (Attack-Centroid-Shift)
+## Stereo Image Fidelity
 
-From phase 3 (`phase3_stereo.py`, sharing its decode pass; logic in
-`transient.py`). Complements MOS/NPER by looking specifically at whether an
-attack, once it starts, is preserved or blurred — NPER
-(`scripts/score_transient.py`, not yet wired into CI) only looks *backward*
-from an onset for pre-echo.
+Stereo fidelity measures how accurately an encoder preserves the spatial soundstage, inter-channel phase, and inter-aural coherence of stereo recordings.
 
-- **Formula**: at each onset, within `[onset, onset+12ms)` (capped at the
-  next onset), compute each side's energy-weighted temporal centroid
-  ($\sum t \cdot e / \sum e$, $e$ = RMS envelope$^2$) independently, then
-  `delta_ms = dec_centroid - ref_centroid`. Positive = decoded energy
-  arrives later (smeared).
-- **A/B sign convention**: per onset, `|candidate_delta| - |base_delta|`;
-  negative = candidate moved closer to the reference (improved).
-- **Reported as a verdict, not a number**: pooled at the onset level (not
-  per-clip means), via a paired bootstrap 95% CI **and** an exact sign test
-  — both must agree or it reads "inconclusive"
-  (`transient.ci_signtest_verdict`). Below `MIN_CENTROID_ONSETS` (30) pooled
-  onsets the row is omitted rather than shown as false precision.
-- **Resolving power (measured, not assumed)**: a 128k-vs-96k bitrate-ladder
-  check (~25% bitrate cut) was mostly "inconclusive" at single-clip scale
-  (n=28-57 onsets, 3 of 4 clips) but resolved cleanly once pooled across all
-  4 gate clips of that one scenario pair (n=148, CI [+0.013, +0.045]ms,
-  sign-test p=0.006). This is why the top-line verdict pools at the
-  **whole-suite** level, not per clip or per scenario — a default `--gate`
-  run (all scenarios) comfortably clears the onset count this needed. A run
-  narrowed with `--scenarios` to very few clips may read "inconclusive" on a
-  real but modest change; that's the metric being honest about its own
-  power, not a bug.
-- **Gating**: diagnostic-only, same tier as Stereo Fidelity above.
-- **Not the same design as `--metric attack_smear`** in
-  `scripts/score_transient.py`, a crossing-based rise-time estimator kept
-  there only as a documented negative result (it needs a quiet pre-onset gap
-  that dense percussive material doesn't have).
+- **Metric**: $1.0 - \text{Inter-Channel Coherence Error}$.
+- **Scale**: $1.0$ represents perfect spatial imaging relative to the uncompressed reference.
+- **Interpretation**: Higher values indicate truer stereo imaging. A positive delta ($\Delta > 0$) means the candidate encoder preserved stereo separation and spatial depth better than the baseline.
 
-## Throughput Δ
+---
 
-Encode-time change vs base (positive = faster). Measured single-core on the
-fixed throughput stimuli. The report also breaks it down per stimulus and flags
-the worst-case scenario.
+## Transient Fidelity & Attack Preservation
 
-## Rate Control: ABR vs. VBR Semantics
+Percussive attacks can expose two distinct errors: energy may arrive too early before an onset (pre-echo), or the attack may be smeared and arrive late. The scoring pipeline retains these as diagnostics separate from MOS and stereo image fidelity. The leaderboard shows pre-echo in a collapsed diagnostic section; the standard A/B comparison report does not show transient values.
 
-The benchmark suite evaluates ABR (Average Bitrate) and VBR (Variable Bitrate) using fundamentally different metrics to maximize Signal-to-Noise Ratio (SNR) and avoid false positives.
+### Attack-centroid shift
 
-### ABR Mode (`-b <bitrate>`)
-- **Objective**: Target a fixed target average bitrate across content, utilizing the bit reservoir to smooth frame-to-frame bitrate variations.
-- **Bitrate Accuracy & Bias**: Measures how closely output bitrates hit the nominal target `cfg["bitrate"]`. Accuracy is reported as `(1.0 - |actual - target| / target) * 100%`, and Bias measures systematic overshooting or undershooting.
+`attack_centroid_ms` measures the difference in energy-weighted temporal centroid after a detected onset, decoded versus reference. Positive values mean decoded energy arrives later; negative values mean it arrives earlier. Values closer to zero indicate better timing fidelity. This is a diagnostic timing measure, not a perceptual score.
 
-### VBR Mode (`-q <vbr_q>`)
-- **Objective**: Maintain a constant perceptual quality level across clips. Clip bitrates naturally fluctuate based on spectral and transient complexity (e.g. complex/noisy clips spend significantly more bits than quiet/simple clips).
-- **VBR Bitrate Δ (vs Base)**: Evaluates the candidate's bitrate change relative to baseline for the same `-q` quality setting: $\frac{\text{cand\_bitrate} - \text{base\_bitrate}}{\text{base\_bitrate}} \times 100\%$.
-- **Target-Bitrate Accuracy Excluded**: VBR is not evaluated against fixed ABR scenario targets, as penalizing content-adaptive bit allocation produces false-positive warnings.
-- **VBR Bitrate Anomaly Detection**: Automatically flags individual clips whose candidate bitrate drifts by $\ge 15\%$ from baseline at the same `-q` setting. This pinpoints specific encoder regressions (e.g., TNS, SBR, or psychoacoustic bugs on specific audio material).
+### Reference-locked pre-echo
 
-Two scenarios, `48k_stereo_48k` and `48k_stereo_56k`, have **no achievable `vbr_q`**: libfaac's AUTO object-type resolution in VBR mode picks HE-AAC when `quantqual <= 75` and forces plain LC-AAC above that (`HE_VBR_QUANTQUAL_MAX` in `libfaac/frame.c`). On 48kHz stereo content HE-AAC tops out around ~41 kbps at q=75 and LC-AAC's cheapest encode is ~71 kbps at q=76 — there is no `-q` value that lands in the 42-70 kbps gap between them. For these scenarios, judge a PR by the **baseline-vs-candidate delta**, not the absolute deviation from `bitrate`.
+`pre_echo_db` measures high-pass (2 kHz) energy in the 6-to-1 ms interval before a refined onset selected from the reference. The 0-to-12 ms post-onset interval supplies event context. Events are eligible only when reference pre-onset energy is at least 20 dB below post-onset energy. The energy floor is -80 dB relative to that event's reference post-window power. A bounded global alignment lag (±250 ms at 48 kHz) is estimated per recording; measurements are retained per channel.
 
-## Bits-adjusted MOS delta
+Raw per-event values are signed: positive values indicate excess decoded pre-onset energy; negative values can reflect attenuation. The leaderboard clamps each event to `max(0, dB)` before pooling, so attenuation cannot cancel excess elsewhere. It shows only the mean positive excess per scenario, inside a collapsed details section; the value does not affect ranking and is not a merge gate. Raw per-clip values remain available in result data and the dedicated TNS evaluation output.
 
-A candidate that simply spends more bits scores higher. Scenarios are compared
-at a fixed `-b`, but nothing holds the *actual* output bitrate equal, so a raw
-`avgMOSd` cannot distinguish **"allocates bits better"** from **"spent more of
-them"**. This has decided rate-control work the wrong way more than once: a
-+1.3% bitrate increase is worth roughly +0.03 MOS at 64 kbps on its own, which
-is larger than most real wins.
+Quiet-reference eligibility limits coverage. Dense material can have no eligible events; a valid empty score list is N/A, not zero. In the leaderboard, N/A also covers rows without a current scored metric, such as failed, missing, or legacy measurements; consult result status and error details to distinguish those cases. Attenuation or high-frequency removal can also lower pre-echo energy without improving fidelity. Treat pre-echo and attack measurements as diagnostics rather than audibility or overall-quality scores. See [Diagnostic scripts](scripts.md) for fresh-run and backfill commands.
 
-`compare_clips.py` therefore prints, for any scenario whose bitrate moved by
-≥0.1%:
+---
 
-```
-48k_stereo_64k: n=49 avgMOSd=+0.0260 ... avg_br=67.4->68.2 (+1.26%) ...
-   bits-adjusted avgMOSd=-0.0056 (at +0.0251 MOS per +1% bits)   <-- the raw delta is explained by bit spend, not allocation
-```
+## Bass Haze
 
-The exchange rate comes from the **baseline's own bitrate ladder**: within a
-family (`48k_stereo` at 24k…256k), the slope of MOS against bitrate is measured
-by central difference around each scenario. No constant is assumed, and the
-estimate is re-derived from whatever baseline you pass in.
+A loud, steady bass that plays on its own (nothing else above about 1 kHz comes close to its level) can leave a faint broadband hiss in the encoded file, because the transform windows spread the bass energy across the whole spectrum and the encoder then quantizes that spread badly. It is audible on clean recordings and invisible to the music corpora, which never contain such a passage. It also barely moves MOS: the same defect costs about 0.9 MOS when the content above 1 kHz is scored alone and about 0.1 when it is scored together with the bass. So this metric measures it directly.
 
-Treat it as an estimate, not a verdict — it is a corpus-average slope applied to
-a scenario mean. To settle a close call, **re-encode the candidate at a scaled
-`-b` so actual bytes match the baseline, then compare directly**. That test
-agreed with this adjustment to within 0.013 MOS on both cases it was checked
-against.
+- **Measurement**: a short synthetic test clip, a deep bass tone over digital silence, is encoded with fixed settings (LC and HE-AAC), decoded, and the decoded audio is compared with the source, with no perceptual model involved. It records how much extra energy the decoded audio carries between 1.2 and 8 kHz, the part of the spectrum the codec reproduces waveform by waveform (the haze). HE-AAC codes the band above it parametrically, so its level there reflects other settings, not this defect.
+- **Scale**: haze is in dB above the source; 0 dB means none. The number is only meaningful against the baseline, not as an absolute level: on the bass clip an encoder with the defect sits roughly 37-55 dB above the source and one without it roughly 7-16 dB, while the control clips read 0 dB.
+- **Interpretation**: lower is better. A negative delta against the baseline means the candidate removes haze; a positive one means it has come back. Two more clips keep the result honest: the same bass under quiet treble, where there is no haze to remove and the reading must stay near 0 dB, and a series of kick drums, where the error just before each kick must not grow, so that removing the haze does not smear real attacks.
+- **Reporting**: unlike the metrics above, it is not an average over the corpus. It is a pass/fail regression guard, reported as the `haze` gate in the summary, so a change to window selection or block switching cannot bring the haze back unnoticed. It does not replace MOS or a listening test, and the clips and thresholds are described under [CI](ci.md#the-haze-gate).
 
-Judge a rate-control change on the adjusted number. Judge a change that is meant
-to alter bitrate (rate-control accuracy work) on both, and report them
-separately.
+---
 
-## Decode errors
+## Bjontegaard-Delta Bitrate (BD-rate)
 
-Count of candidate clips whose encoded `.aac` ffmpeg could not decode cleanly
-(non-zero exit **or** any `-v error` stderr — ffmpeg returns 0 even on hard
-decoder errors). Always reported; only fails the run under `--strict-decode`.
-See [ci.md](ci.md).
+Evaluating quality at a fixed target bitrate can be misleading because encoders often slightly overshoot or undershoot their target. A codec that overshoots spends extra bits to gain quality, appearing "better" than it actually is.
 
-## Per-band distortion (diagnostic)
+**BD-rate solves this by measuring the percentage difference in bitrate required to achieve the exact same perceptual quality (MOS).**
 
-Not a headline metric — an on-demand tool (`scripts/band_diag.py`,
-`scripts/compare_clips.py --bands`). Reports RMS log-spectral error vs the reference in
-fixed bands (0–4k, 4–8k, 8–12k, 12–18.4k, 18.4–24k). It localizes *where* in the
-spectrum quality is lost; the 8–12k vs 12–18.4k split maps to an HE-AAC
-half-rate core's top octave vs its SBR band.
+### How to Read BD-rate
+- **Negative BD-rate (%)**: **Superior efficiency.** The candidate encoder achieves identical sound quality using fewer bits (e.g., $-5.0\%$ BD-rate means 5% bit savings).
+- **Positive BD-rate (%)**: **Inferior efficiency.** The candidate encoder requires more bits to reach equal quality.
+
+### Curve Fitting & Profile Segmentation
+BD-rate models rate-quality curves across bitrates with monotone piecewise-cubic (PCHIP) interpolation through every rung. A least-squares cubic swings between unevenly spaced rungs near MOS saturation and can score a candidate that uses fewer bits for higher MOS at every rung as a loss; PCHIP cannot. Curves are segmented by codec profile (e.g., Low Complexity LC vs. High Efficiency HE-AAC) to ensure fair comparisons within identical coding profiles.
+
+---
+
+## Rate Control & Elementary Stream Bitrate Accuracy
+
+To measure true codec bit distribution without container noise, bitrates are calculated directly from the **audio elementary stream (ES) payload**:
+
+### Why Container Overhead is Excluded
+Container headers (such as MP4/M4A `ftyp`, `moov`, and metadata atoms) add 1.5–2.0 KB of fixed non-audio byte overhead. On short audio clips (5–10 seconds at 16–32 kbps), container overhead introduces a false +7% to +15% bitrate "overshoot" that the encoder's rate-control engine is not responsible for.
+
+### Calculation
+$$\text{Actual Bitrate (kbps)} = \frac{\text{Elementary Stream Audio Bytes} \times 8}{\text{Uncompressed Audio Duration (seconds)} \times 1000}$$
+
+### Rate Control Modes
+- **Average Bitrate (ABR)**: Evaluates how accurately the encoder hits target bitrates and flags systematic overshoot or undershoot bias.
+- **Variable Bitrate (VBR)**: Evaluates relative bitrate changes at equal quality settings ($q$), flagging clips where bitrate drifts significantly ($\ge 15\%$) relative to baseline.
+
+---
+
+## Encoding Throughput & Speed
+
+- **Speed (xRealtime / xRT)**: Ratio of encoded audio duration to processing time (e.g., $50\text{xRT}$ means 1 second of compute time encodes 50 seconds of audio).
+- **Deterministic Instruction Counting**: Evaluates CPU instruction counts (`I refs`) on fixed benchmark stimuli to eliminate background runner load and host VM timing noise.
+
+---
+
+## Decoder Conformance SNR & MOS Inheritance
+
+Decoder correctness is measured against the **cached ffmpeg decode of the
+same bitstream** (the encoder phase's own conformance reference), not the
+original uncompressed source -- this isolates decoder-implementation bugs
+from the encoder's lossy-compression error, which `snr_db` (measured against
+the original) still captures separately.
+
+- **Conformance SNR (`conformance_snr_db`)**: SNR in dB between a decoder's
+  output and the ffmpeg decode of the same bitstream. `inf`/bit-exact is
+  ideal; the `--gate` FAAD3 check requires >= 60 dB.
+- **MOS inheritance**: at conformance SNR >= 60 dB, a decoder's output is
+  perceptually indistinguishable from the ffmpeg decode already scored in
+  the encoder phase, so it inherits that MOS (`mos_source: "inherited"`)
+  instead of a fresh scoring pass. Below 60 dB, or when no reference decode
+  is available, the decoder's own output is scored directly
+  (`mos_source: "scored"`).
+
+## Robustness: Pass / Fail / Timeout / Runaway
+
+Corrupted-bitstream decoding (a separate decode-only pass, not scored) is
+classified per decoder:
+- **Pass**: exits cleanly, output PCM size is consistent with the intact
+  stream.
+- **Fail**: nonzero exit / decode error.
+- **Timeout**: exceeded the decode time budget.
+- **Runaway**: exits 0 but its output PCM exceeds 4x the intact stream's
+  expected size -- it did not fail cleanly, it kept synthesizing audio past
+  a desynced frame/length field. Counted as a failure, not a pass.
+
+## Per-Band Spectral Distortion
+
+A diagnostic metric analyzing RMS log-spectral error across 5 frequency bands (0–4 kHz, 4–8 kHz, 8–12 kHz, 12–18.4 kHz, 18.4–24 kHz). This pinpoints precisely where in the frequency spectrum high-frequency roll-off, spectral hole filling, or Bandwidth Extension (SBR) distortion occurs.
+
+---
+
+## Code & Memory Footprint (Flash & RAM)
+
+Evaluating library memory requirements separates non-volatile code storage (Flash/ROM) from active process memory (SRAM):
+
+- **Flash / Code Footprint (ROM)**: Calculated as `.text + .rodata + .data`. Includes executable instructions (`.text`), read-only constants/tables (`.rodata`), and initial values for writable variables (`.data` stored in Flash before startup).
+- **Static Process RAM Footprint**: Calculated as `.data + .bss`. Initialized and uninitialized writable variables allocated in RAM when loaded into process memory. Converting mutable tables to `const` reduces `.data`, directly saving RAM.
+- **Peak Dynamic RAM (Max RSS)**: Measured in isolated single-process runs during throughput benchmark passes to track peak physical memory high-water marks (in KB/MB) free from parallel worker pool overhead.
+
+## Gapless Playback
+
+An MP4 records the encoder delay and padding in an edit list (`elst`) and an
+`iTunSMPB` tag. Without them a player cannot trim the priming samples. The gapless check
+(`gapless.py`, run alongside Phase 2) reads, for up to 100 streams per run, whether either tag is
+present, then decodes the stream with the merged FAAD3 (which trims by them) and
+reports `frame_error` (decoded minus source frames, at the source rate) and `lag`
+(sample offset against the source, searched within the codec-delay window).
+
+The `gapless` gate judges each stream by what it claims, so builds that predate
+the tags are not failed for lacking them:
+
+- a candidate stream **with** tags must be sample-exact: |`frame_error`| <= 4 and
+  |`lag`| <= 8 samples, otherwise it fails;
+- a stream that **had** tags in the baseline and has none in the candidate fails;
+- a stream untagged on both sides is not judged, and a run with no tagged stream
+  on either side is reported as a skip, never a pass.
+
+Old faac decodes by accident of its muxer (1.30: aligned, 1.40: 2048 samples
+late), which is why untagged streams are never required to be exact. The block is
+stored under `gapless` in the results JSON.
+
+## Decoder output equality
+
+Phase 5 (`phase5_decoder_diff.py`) decodes each selected `.m4a` stream once with
+baseline faad and once with candidate faad into fresh temporary WAV paths. It
+compares signed 16-bit PCM samples exactly, excluding WAV headers. It performs no
+alignment, truncation, tolerance, MOS scoring, or comparison against reference
+audio.
+Frame counts are samples per channel; `first_diff_sample` is a zero-based
+interleaved sample index (the common-prefix length for a pure length change).
+`max_abs_diff` is in PCM integer units, and `snr_db_vs_base` uses the baseline
+energy and zero-pads unequal lengths for diagnostics only. Undefined SNR is null.
+Channel-count or sample-rate changes also count as changed output.
+
+The JSON `decoder_diff` block counts `streams` and `unchanged`, retaining details
+only in `changed` and `failed`; missing binaries produce `{"skipped": "reason"}`.
+This is an exact-equality check, not a quality score: a difference says neither
+decoder is better or worse. The `decoder` gate answers exact equality, with no
+thresholds, and should only be enabled when equality is the intended criterion.

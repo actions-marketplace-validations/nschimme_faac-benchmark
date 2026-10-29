@@ -35,7 +35,7 @@ import scipy.signal
 import soundfile as sf
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-from utils import wav_conv
+from utils import wav_conv, is_faac_legacy, loudest_window_start
 
 
 # ── algorithm constants ────────────────────────────────────────────────────────
@@ -106,14 +106,17 @@ def load_mono(path):
 
 
 def decode_aac(aac_path, wav_path, sr=48000, channels=1):
-    """Decode AAC to WAV via FAAD2 (with ffmpeg fallback)."""
+    """Decode AAC to WAV via FAAD3 (with ffmpeg fallback)."""
     if not wav_conv(aac_path, wav_path, rate=sr, channels=channels):
         raise RuntimeError(f'AAC decode failed for {aac_path}')
 
 
 def encode_aac(faac_bin, wav_path, aac_path, bitrate, extra_args=None, env_extra=None):
     """Encode WAV to AAC/M4A via FAAC at the given total bitrate (kbps)."""
-    cmd = [faac_bin, '-w', '-b', str(bitrate), '-o', aac_path, wav_path]
+    cmd = [faac_bin]
+    if is_faac_legacy(faac_bin):
+        cmd.append('-w')
+    cmd.extend(['--overwrite', '-b', str(bitrate), '-o', aac_path, wav_path])
     if extra_args:
         cmd.extend(extra_args)
     env = dict(os.environ)
@@ -142,8 +145,11 @@ def require_tuning_build(faac_bin):
         subprocess.run(['ffmpeg', '-y', '-f', 'lavfi', '-i',
                         'sine=frequency=1000:duration=0.2', '-ar', '48000',
                         '-ac', '1', wav], capture_output=True, check=True)
-        out = subprocess.run([faac_bin, '-w', '-b', '64', '-o', os.path.join(tmp, 'probe.m4a'), wav],
-                             capture_output=True)
+        cmd = [faac_bin]
+        if is_faac_legacy(faac_bin):
+            cmd.append('-w')
+        cmd.extend(['-b', '64', '-o', os.path.join(tmp, 'probe.m4a'), wav])
+        out = subprocess.run(list(cmd), capture_output=True)
         banner = 'FAAC_TUNING build' in out.stderr.decode(errors='replace')
     if not banner:
         sys.exit(f'{faac_bin} is not a tuning build; FAAC_* knobs would be ignored.\n'
@@ -226,9 +232,11 @@ def find_lag(ref_mono, dec_mono, sr, search_seconds=3):
     so the decoded audio starts ~2048 samples AHEAD of the reference content.
     This produces lag = +D (positive) where D ≈ encoder_delay_samples.
     """
-    n = min(len(ref_mono), len(dec_mono), sr * search_seconds)
-    r = ref_mono[:n] / (np.std(ref_mono[:n]) + 1e-10)
-    d = dec_mono[:n] / (np.std(dec_mono[:n]) + 1e-10)
+    m = min(len(ref_mono), len(dec_mono))
+    n = min(m, sr * search_seconds)
+    s = loudest_window_start(ref_mono[:m], n)
+    r = ref_mono[s:s + n] / (np.std(ref_mono[s:s + n]) + 1e-10)
+    d = dec_mono[s:s + n] / (np.std(dec_mono[s:s + n]) + 1e-10)
     corr = scipy.signal.correlate(r, d, mode='full')
     lag = int(np.argmax(corr)) - (n - 1)
     return lag
