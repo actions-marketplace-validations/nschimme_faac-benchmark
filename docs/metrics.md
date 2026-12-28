@@ -29,6 +29,30 @@ Stereo fidelity measures how accurately an encoder preserves the spatial soundst
 - **Scale**: $1.0$ represents perfect spatial imaging relative to the uncompressed reference.
 - **Interpretation**: Higher values indicate truer stereo imaging. A positive delta ($\Delta > 0$) means the candidate encoder preserved stereo separation and spatial depth better than the baseline.
 
+### Stereo image (a second axis, warn-only gate)
+
+The frame coherence above is a broadband, time-domain figure, so the low band dominates it and it cannot say where in the spectrum an image was lost. This axis scores the whole range, band by band. It sits beside MOS and is never added to it: MOS is monaural, so a change that trades timbre for image moves one axis and not the other, and a blended number would hide the trade.
+
+- **Score**: per band (0.2-0.5, 0.5-1, 1-2, 2-3.5, 3.5-5, 5-8, 8-12, 12-16 and 16-20 kHz), the mean over one-second windows of |ICC(source) - ICC(decode)|. Below 2 kHz ICC is the signed real inter-channel coherence the parametric-stereo tool codes (summed cross-spectrum over the geometric mean of the channel energies); the sign is kept, so a narrowed image, a widened one and a polarity error all register. From 2 kHz up it is the per-bin coherence magnitude, energy-weighted across the band. Above about 1.5 kHz listeners follow the envelopes at the two ears, not the fine-structure phase, and a band-summed real ICC scores an inter-channel delay of a few tens of microseconds as a loss of image: on `fatboy` it read 0.77 for a band whose per-bin coherence is 0.98, and it rated intensity stereo, which writes in-phase copies, as improving it. About half the corpus's sources show a gap above 0.1 between the two at 12-16 kHz.
+- **Unit**: steps of the ISO parametric-stereo ICC quantiser (`ps_icc_invq`, 0 = fully coherent, 7 = anti-phase). The grid is finest near +1, where listeners resolve coherence best. Raw differences are stored beside it.
+- **Source floor**: a window where the source band is more than 40 dB under the window's total is not scored. Only the source decides, so a decode that empties the image of a band still scores the worst case for that window.
+- **Bandwidth is not image**: each band's decoded energy relative to the source's is recorded. A band either build delivers below -20 dB, or whose level differs between the two builds by more than 0.5 dB (the 99th percentile of the level change between identical encodes 2 kbps apart is 0.16 dB), is left out of that clip and shown as "not comparable", so a lowpass is not read as image damage, nor a build that carries more or less of a band credited for what it carries. Bandwidth belongs on its own axis.
+- **Aggregate**: the equal-weight mean of the gated bands, those up to 16 kHz, that both builds delivered at a matching level for at least half the clips at every rung. The weights are fixed and are not tuned. The 16-20 kHz band is scored and shown in the details as "not gated": it is the noisiest band (its noise floor is five times the others') and the least audible, and encoders' lowpasses sit near it. The summary names the gated band that moved most.
+- **Decoders**: each clip is scored on the scoring decoder and on FFmpeg, and the results record which decoder produced each number. A decoder that ignores a stereo tool shows no change, so a change only a spec-following decoder realises is reported as closer on that decoder and unchanged on FFmpeg. A requested decoder that fails is recorded as `<decoder>->ffmpeg` (or `->faad2`) and is not used as that decoder's score.
+- **Ladders**: results are compared across the same ladders `bd_rate` fits, one corpus at one object type. Each build's rungs are placed at the bitrate they actually delivered and joined by a monotone curve; the band figure is the difference between the two curves (positive = candidate closer to the source) integrated over the log bitrate they share. Spending more bits therefore earns no credit, which matters for VBR. HE ladders are reported in the details and never gated: above the SBR crossover a band measures the decoder's SBR stereo, not noise substitution.
+- **Report**: the summary shows one `Stereo image` row, and only when the aggregate moves by more than the noise floor or a trade needs a decision. The `stereo` gate is a decision gate and is quiet unless it fires. It warns when the image is farther from the source than the floor, and says "a trade, needs a decision" when the image and `bd_rate` move in opposite directions, either way; it does not fail a run. There is no hard-fail line because none exists for this metric: FAAC's whole gap to Apple, integrated over the LC ladder, is 0.0055, under twice the floor, and reverting an accepted masking change (a normal quantizer PR) moves the aggregate by 0.005, so any line above the floor would block ordinary work and catch nothing a real regression produces. Every band and rung is in the collapsed details.
+- **Noise floor**: 0.003 steps on the aggregate. On CI's own full dataset, two bitstream-changing changes that are not stereo changes moved it by at most 0.0002 (aiming ABR 1% high, bitrate +0.86%) and 0.0005 (reverting a past CBR rate-control commit), on both decoders and both LC ladders; the floor is twice the larger, rounded up, with a minimum of 0.003. A single band is much noisier (the 12-16 kHz band's 95th percentile is 0.03 on 19-clip subsets), so the gate reads the aggregate. VBR was not exercised by those two changes, so its floor is not known.
+- **Checked against**: synthetic degradations of corpus clips applied inside one band at a time. Independent noise (a PNS-like loss) is monotone on every clip in all nine bands, identical noise in both channels (a control that must not register) reads under 0.01 of the independent-noise effect, and delay and gain invariance hold; a delay of the right channel registers strongly below 1.5 kHz (1.5-4 steps) and not from 2 kHz up (0.001 at 0.1 ms, 0.008 at 0.3 ms). Real encodes behave as they should: `--no-pns` moves only the bands above 12 kHz (+0.5 and +1.4 steps; at most 0.004 below 3.5 kHz), a mark that only a spec-following decoder honours changes FAAD3's score and leaves FFmpeg's exactly identical in every band, forced intensity stereo at 96 kbps registers from 0.5 kHz up on both decoders, a lowpass at 12 kHz moves the aggregate by 0.01 (under the floor), and the short-window mid/side probe is farther from the source on `fatboy` at 12-16 kHz (-0.36), as it is across the corpus.
+- **Limits**:
+  - It has not been validated against listeners. Its magnitude-squared predecessor rank-correlated with IgorC's 128 kbps AAC-LC grades at +0.70 [0.43, 0.86], against +0.77 for benchmark MOS, was confounded with the encoder family, and ranked Apple and FDK better than FFmpeg's new encoder on `fatboy`, where the listener rates them worse; the present metric has not been re-scored against that set.
+  - Neither form sees level balance, so a width ladder is not monotone on a panned source, and an intensity-stereo or mid/side error that shifts the balance without changing the correlation is invisible. Above 2 kHz a side channel that outweighs the mid channel also folds. Per-band level difference is the next component.
+  - Above 2 kHz it cannot see the loss of interaural envelope timing on transients, by design: that needs an envelope measure, not a per-bin one.
+  - A delay of 1 ms or more still reads a little at 2 kHz and above (0.04-0.18 steps, about the same in every band) because it is a few percent of a 21 ms analysis segment and the unit is steep near full coherence.
+  - The per-bin coherence of two independent signals reads about 0.1, not 0, with this segment length, in both the source and the decode.
+  - The 200-500 Hz band leaks into 0.5-1 kHz, about 0.2 of its own effect.
+  - Intensity stereo changes the score in every band, and in the 0.5-3.5 kHz bands it makes it worse at 96 kbps, so a stereo-tool policy change needs the whole aggregate, not one band.
+
+
 ---
 
 ## Transient Fidelity & Attack Preservation
@@ -149,13 +173,28 @@ An MP4 records the encoder delay and padding in an edit list (`elst`) and an
 (`gapless.py`, run alongside Phase 2) reads, for up to 100 streams per run, whether either tag is
 present, then decodes the stream with the merged FAAD3 (which trims by them) and
 reports `frame_error` (decoded minus source frames, at the source rate) and `lag`
-(sample offset against the source, searched within the codec-delay window).
+(sample offset against the source, searched within the codec-delay window). The `lag` of a
+stream is report-only: at low rates the decode keeps only some partials and the music's own
+periodicity makes several lags look equally good, so it can read hundreds of samples off a
+stream that is aligned.
+
+The delay itself is measured on a synthetic probe, once for every distinct configuration (scenario
+and encoder flags) in the whole matrix, not only the sampled streams. The probe is 12 s of seeded
+log-sweep bursts, a different sequence per channel, encoded with the configuration's own flags,
+decoded with FAAD3 and compared per channel in the 300 Hz to 6 kHz band by correlation peak
+magnitude (polarity is kept). A configuration's delay is the median over its channels, since a
+delay moves every channel alike while the low-rate core's phase error does not (a 12 kbps stereo
+decode reads about -11 and +12). Each probe also carries a self-test: a 1337-sample shift injected
+into its decode must be read back within 8 samples, and the probe must be coded as the same
+object type (LC or HE) as the stream it stands for. A probe that fails either, or cannot be
+encoded, fails the gate; it is never skipped. Results written before the probe carry no
+`configs` and are judged on the stream's own lag as before.
 
 The `gapless` gate judges each stream by what it claims, so builds that predate
 the tags are not failed for lacking them:
 
-- a candidate stream **with** tags must be sample-exact: |`frame_error`| <= 4 and
-  |`lag`| <= 8 samples, otherwise it fails;
+- a candidate stream **with** tags must be sample-exact: |`frame_error`| <= 4 and its
+  configuration's probe delay |`lag`| <= 8 samples, otherwise it fails;
 - a stream that **had** tags in the baseline and has none in the candidate fails;
 - a stream untagged on both sides is not judged, and a run with no tagged stream
   on either side is reported as a skip, never a pass.

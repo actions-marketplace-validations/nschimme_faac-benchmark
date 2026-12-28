@@ -24,7 +24,7 @@ import hashlib
 import platform
 from contextlib import contextmanager
 
-from utils import (get_binary_size, get_elf_section_sizes, get_ffmpeg_path,
+from utils import (ffmpeg_aac_footprint, get_binary_size, get_elf_section_sizes, get_ffmpeg_path,
                    get_faad_path, ffmpeg_probe, durations_match, decode_validate, find_linked_lib,
                    resolve_wrapper_target, is_system_library, flatten_arg_list,
                    probe_version, make_unique_name_and_id, compute_snr, safe_run,
@@ -59,7 +59,7 @@ def decoder_row_key(decoder):
 
 
 class Decoder:
-    def __init__(self, name, binary_path, tool_id, lib_name_substr=None, lib_override=None):
+    def __init__(self, name, binary_path, tool_id, lib_name_substr=None, lib_override=None, os_provided=False):
         self.name = name
         self.binary_path = binary_path
         self.tool_id = tool_id
@@ -70,7 +70,13 @@ class Decoder:
         lib_path = lib_override or (find_linked_lib(measure_bin, lib_name_substr) if lib_name_substr else None)
 
         measured_path = None
-        if lib_path and not lib_override and is_system_library(lib_path):
+        if os_provided:
+            # Ships with the OS (Apple AAC): its codec lives in the dyld shared
+            # cache / AudioCodecs.component, shared with other codecs and not
+            # something an integrator budgets for. Same as a /System/ library:
+            # zero, never the afconvert CLI stub.
+            self.size = 0
+        elif lib_path and not lib_override and is_system_library(lib_path):
             self.size = 0
         elif lib_path:
             self.size = get_binary_size(lib_path)
@@ -122,6 +128,13 @@ class FAADDecoder(Decoder):
 class FFmpegDecoder(Decoder):
     def __init__(self, name, binary_path, tool_id="ffmpeg_aac"):
         super().__init__(name, binary_path, tool_id, lib_name_substr=None)
+        # The ffmpeg launcher and shared libavcodec hold every codec; size
+        # only the AAC objects when the install exposes them.
+        aac = ffmpeg_aac_footprint(binary_path, "decoder")
+        if aac:
+            self.text_size, self.rodata_size = aac["text"], aac["rodata"]
+            self.bss_size, self.data_size = aac["bss"], aac["data"]
+            self.size = aac["text"] + aac["rodata"] + aac["data"]
 
     def get_decode_cmd(self, input_path, output_path):
         return [self.binary_path, "-y", "-i", input_path, "-sample_fmt", "s16", output_path]
@@ -129,10 +142,27 @@ class FFmpegDecoder(Decoder):
 
 class AFConvertDecoder(Decoder):
     def __init__(self, name, binary_path, tool_id="afconvert"):
-        super().__init__(name, binary_path, tool_id, lib_name_substr="AudioToolbox")
+        super().__init__(name, binary_path, tool_id, lib_name_substr="AudioToolbox", os_provided=True)
 
     def get_decode_cmd(self, input_path, output_path):
-        return [self.binary_path, "-f", "WAVE", "-d", "LEI16", input_path, output_path]
+        cmd = [self.binary_path, "-f", "WAVE", "-d", "LEI16"]
+        # An 8-channel stream decodes in element order with no layout; WAVE_7_1 asks for
+        # L R C LFE Rls Rrs Ls Rs (WAVE order), which the other decoders write.
+        if self._channels(input_path) == 8:
+            cmd += ["-l", "WAVE_7_1"]
+        return cmd + [input_path, output_path]
+
+    @staticmethod
+    def _channels(path):
+        afinfo = shutil.which("afinfo")
+        if not afinfo:
+            return 0
+        try:
+            out = subprocess.run([afinfo, path], capture_output=True, text=True, timeout=30).stdout
+        except (OSError, subprocess.SubprocessError):
+            return 0
+        m = re.search(r"(\d+) ch,", out)
+        return int(m.group(1)) if m else 0
 
 
 class HelixAACDecoder(Decoder):
@@ -142,6 +172,15 @@ class HelixAACDecoder(Decoder):
 
     def get_decode_cmd(self, input_path, output_path):
         return [self.binary_path, input_path, output_path]
+
+
+class IttiamAACDecoder(Decoder):
+    def __init__(self, name, binary_path, tool_id="xaac_dec"):
+        super().__init__(name, binary_path, tool_id, lib_name_substr="libxaacdec")
+        self.requires_adts = False
+
+    def get_decode_cmd(self, input_path, output_path):
+        return [self.binary_path, f"-ifile:{input_path}", f"-ofile:{output_path}"]
 
 
 class FDKDecoder(Decoder):
@@ -316,6 +355,30 @@ def get_decoder_instance(decoder_type="ffmpeg", binary_path=None, lib_override=N
         display_name = f"FDK AAC {ver}" if ver else "FDK AAC"
         return FDKDecoder(display_name, f_bin, "fdk_aac_dec")
 
+    elif decoder_type in ("xaac", "xaacdec", "libxaac", "ittiam", "ittiam_aac"):
+        x_bin = binary_path
+        if not x_bin:
+            script_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+            default_bin = os.path.join(script_root, "bin", "xaacdec")
+            if os.path.exists(default_bin):
+                x_bin = default_bin
+            else:
+                build_script = os.path.join(script_root, "scripts", "build_libxaac.sh")
+                if os.path.exists(build_script):
+                    try:
+                        res = safe_run([build_script], capture_output=True, check=False)
+                        if res.returncode == 0 and os.path.exists(default_bin):
+                            x_bin = default_bin
+                    except Exception:
+                        pass
+                if not x_bin:
+                    x_bin = shutil.which("xaacdec")
+        ver = version
+        if not ver and x_bin and os.path.exists(x_bin):
+            ver = probe_version(x_bin, ["-help", "-h", "-v"], [r"Rev:\s*(\d+\.\d+(?:\.\d+)*)", r"v?(\d+\.\d+(?:\.\d+)*)"])
+        display_name = f"Ittiam AAC {ver}" if ver else "Ittiam AAC"
+        return IttiamAACDecoder(display_name, x_bin, "xaac_dec")
+
     elif decoder_type in ("afconvert", "apple"):
         a_bin = binary_path or shutil.which("afconvert")
         ver = version
@@ -456,6 +519,37 @@ def detect_decoders(args):
             if probe_decoder_capability(dec):
                 decoders.append(dec)
 
+    xaac_dec_bins = flatten_arg_list(getattr(args, "xaac_dec_bin", None))
+    if not xaac_dec_bins:
+        script_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        default_bin = os.path.join(script_root, "bin", "xaacdec")
+        if os.path.exists(default_bin):
+            xaac_dec_bins = [default_bin]
+        else:
+            build_script = os.path.join(script_root, "scripts", "build_libxaac.sh")
+            if os.path.exists(build_script):
+                try:
+                    res = safe_run([build_script], capture_output=True, check=False)
+                    if res.returncode == 0 and os.path.exists(default_bin):
+                        xaac_dec_bins = [default_bin]
+                except Exception:
+                    pass
+            if not xaac_dec_bins:
+                which_xaac = shutil.which("xaacdec")
+                if which_xaac:
+                    xaac_dec_bins = [which_xaac]
+
+    for x_bin in xaac_dec_bins:
+        if os.path.exists(x_bin):
+            dec = get_decoder_instance("xaac", binary_path=x_bin)
+            name, tool_id = make_unique_name_and_id(dec.name.rsplit(" ", 1)[0] if " " in dec.name else dec.name,
+                                                    dec.name.rsplit(" ", 1)[1] if " " in dec.name else None,
+                                                    dec.tool_id, existing_names, existing_ids)
+            dec.name = name
+            dec.tool_id = tool_id
+            if probe_decoder_capability(dec):
+                decoders.append(dec)
+
     return decoders
 
 
@@ -546,10 +640,17 @@ def time_decode_once(decoder, bitstream_input, output_dir):
         res, seconds, rss = measure_peak_ram(command, env=decoder.get_run_env() or None)
         if res.returncode != 0 or not os.path.exists(scratch):
             raise RuntimeError(f"Decode failed ({res.returncode}): {res.stderr!r}")
-        info = sf.info(scratch)
+        # A decoder can exit 0 yet leave a WAV the strict parser rejects
+        # (e.g. a header declaring more data than was written). That is a
+        # failed timing for this job, not a reason to abort the whole run.
+        try:
+            info = sf.info(scratch)
+            pcm_bytes = wav_pcm_info(scratch)["pcm_bytes"]
+        except (ValueError, sf.LibsndfileError) as exc:
+            raise RuntimeError(f"Decoder wrote an unreadable WAV ({os.path.getsize(scratch)} bytes): {exc}") from exc
         return {"milliseconds": seconds * 1000.0, "peak_rss_kb": rss,
                 "command": command, "output_bytes": os.path.getsize(scratch),
-                "pcm_bytes": wav_pcm_info(scratch)["pcm_bytes"],
+                "pcm_bytes": pcm_bytes,
                 "output_info": {"rate": info.samplerate, "channels": info.channels,
                                 "frames": info.frames, "subtype": info.subtype}}
     finally:

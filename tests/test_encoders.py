@@ -8,6 +8,16 @@ import codec_bench.encoders as enc
 import compare_codecs as cd
 from tests.helpers import scenario_at
 
+import contextlib
+from unittest import mock as _mock
+
+
+@contextlib.contextmanager
+def unittest_mock_ffmpeg(path):
+    with _mock.patch.object(enc, "get_ffmpeg_path", return_value=path):
+        yield
+
+
 class TestEncoders(unittest.TestCase):
     def test_profile_labels(self):
         self.assertEqual(enc.profile_label("lc"), "LC")
@@ -43,6 +53,35 @@ class TestEncoders(unittest.TestCase):
         self.assertIn("faac", cmd[0])
         self.assertIn("-b", cmd)
         self.assertIn("128", cmd)
+
+    def test_faac_default_rate_control_follows_cbr_support(self):
+        e = enc.FAACEncoder("FAAC", "/nonexistent/faac")
+        e.legacy, e.supports_cbr = False, True
+        self.assertNotIn("--cbr", e.get_encode_cmd("in.wav", "o.m4a", 64, 2, 48000))
+        e.default_rate_control = "cbr"   # what compare_codecs sets when supports_cbr
+        cmd = e.get_encode_cmd("in.wav", "o.m4a", 64, 2, 48000)
+        self.assertIn("--cbr", cmd)
+        self.assertEqual(cmd[cmd.index("-b") + 1], "64")
+        # an explicit caller (phase1, phase4_haze) still wins over the default
+        self.assertNotIn("--cbr", e.get_encode_cmd("in.wav", "o.m4a", 64, 2, 48000, rate_control="abr"))
+
+    def test_faac_without_cbr_in_help_is_not_cbr_capable(self):
+        from unittest import mock
+        enc._FAAC_CBR_CACHE.clear()
+        out = mock.Mock(stdout="usage: faac --object-type", stderr="")
+        with mock.patch.object(enc, "safe_run", return_value=out):
+            self.assertFalse(enc.faac_has_cbr("/x/faac"))
+        enc._FAAC_CBR_CACHE.clear()
+        out = mock.Mock(stdout="-b ABR  --cbr CBR", stderr="")
+        with mock.patch.object(enc, "safe_run", return_value=out):
+            self.assertTrue(enc.faac_has_cbr("/y/faac"))
+        enc._FAAC_CBR_CACHE.clear()
+
+    def test_afconvert_is_forced_to_cbr(self):
+        af = enc.AFConvertEncoder("Apple AAC", "/usr/bin/afconvert", profile="lc")
+        with unittest_mock_ffmpeg(None):
+            cmd = af.get_encode_cmd("in.wav", "o.m4a", 64, 2, 44100)
+        self.assertEqual(cmd[cmd.index("-s") + 1], "0")
 
     def test_exhale_encoder_commands(self):
         exhale_enc = enc.ExhaleEncoder("xHE-AAC", "/usr/bin/exhale", tool_id="exhale")
@@ -92,9 +131,60 @@ class TestEncoders(unittest.TestCase):
             self.assertIn("xHE-AAC (exhale)", content)
             self.assertIn("4.120", content)
 
+    def test_ittiam_aac_encoder_commands_and_support(self):
+        enc_lc = enc.IttiamAACEncoder("Ittiam AAC 2.0", "/usr/bin/xaacenc", tool_id="xaac_enc", profile="lc")
+        self.assertEqual(enc_lc.file_ext, ".m4a")
+        cmd_lc = enc_lc.get_encode_cmd("in.wav", "out.m4a", 128, 2, 48000)
+        self.assertEqual(cmd_lc, ["/usr/bin/xaacenc", "-ifile:in.wav", "-ofile:out.m4a", "-br:128000", "-aot:2", "-adts:1"])
+
+        enc_he = enc.IttiamAACEncoder("Ittiam AAC 2.0", "/usr/bin/xaacenc", tool_id="xaac_enc", profile="he")
+        cmd_he = enc_he.get_encode_cmd("in.wav", "out.m4a", 64, 2, 48000)
+        self.assertEqual(cmd_he, ["/usr/bin/xaacenc", "-ifile:in.wav", "-ofile:out.m4a", "-br:64000", "-aot:5", "-adts:1"])
+
+        enc_hev2 = enc.IttiamAACEncoder("Ittiam AAC 2.0", "/usr/bin/xaacenc", tool_id="xaac_enc", profile="hev2")
+        cmd_hev2 = enc_hev2.get_encode_cmd("in.wav", "out.m4a", 32, 2, 48000)
+        self.assertEqual(cmd_hev2, ["/usr/bin/xaacenc", "-ifile:in.wav", "-ofile:out.m4a", "-br:32000", "-aot:29", "-adts:1"])
+
+        enc_usac = enc.IttiamAACEncoder("Ittiam AAC 2.0", "/usr/bin/xaacenc", tool_id="xaac_enc", profile="usac")
+        cmd_usac = enc_usac.get_encode_cmd("in.wav", "out.m4a", 64, 2, 48000)
+        self.assertEqual(cmd_usac, ["/usr/bin/xaacenc", "-ifile:in.wav", "-ofile:out.m4a", "-br:64000", "-aot:42"])
+
+        # Channel support
+        ok_2ch, _ = enc_lc.supports_scenario(128, 2, 48000)
+        self.assertTrue(ok_2ch)
+        ok_6ch, reason_6ch = enc_lc.supports_scenario(256, 6, 48000)
+        self.assertFalse(ok_6ch)
+        self.assertIn("max 2 channels", reason_6ch)
+
+        # USAC bitrates
+        ok_usac_64, _ = enc_usac.supports_scenario(64, 2, 48000)
+        self.assertTrue(ok_usac_64)
+        ok_usac_48, reason_usac = enc_usac.supports_scenario(48, 2, 48000)
+        self.assertFalse(ok_usac_48)
+        self.assertIn("restricted to 64 or 96 kbps", reason_usac)
+
+    def test_get_encoder_instance_ittiam(self):
+        e1 = enc.get_encoder_instance("ittiam", binary_path="/usr/bin/xaacenc")
+        self.assertIsInstance(e1, enc.IttiamAACEncoder)
+        self.assertEqual(e1.binary_path, "/usr/bin/xaacenc")
+
+        e2 = enc.get_encoder_instance("xaacenc", binary_path="/usr/bin/xaacenc")
+        self.assertIsInstance(e2, enc.IttiamAACEncoder)
+
     def test_afconvert_rebranding(self):
         af_enc = enc.AFConvertEncoder("Apple AAC 15.3", "/usr/bin/afconvert", tool_id="afconvert", profile="lc")
         self.assertEqual(af_enc.name, "Apple AAC 15.3")
+
+    def test_afconvert_encodes_7_1_with_the_front_side_back_layout(self):
+        af = enc.AFConvertEncoder("Apple AAC", "/usr/bin/afconvert", profile="lc")
+        self.assertTrue(af.supports_scenario(448, 8, 48000)[0])
+        self.assertFalse(af.supports_scenario(448, 7, 48000)[0])
+        self.assertFalse(enc.AFConvertEncoder("Apple AAC", "/usr/bin/afconvert", profile="he")
+                         .supports_scenario(448, 8, 48000)[0])
+        cmd = af.get_encode_cmd("in.wav", "out.m4a", 448, 8, 48000)
+        # AAC_7_1_B carries the back pair; MPEG_7_1_B/AAC_7_1 is the wide 7.1 and drops it.
+        self.assertEqual(cmd[cmd.index("-l") + 1], "AAC_7_1_B")
+        self.assertEqual(cmd[0], "/usr/bin/afconvert")
 
     def test_afconvert_supports_scenario(self):
         af_lc = enc.AFConvertEncoder("Apple AAC", "/usr/bin/afconvert", profile="lc")

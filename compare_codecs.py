@@ -462,8 +462,18 @@ def process_encoder_task(encoder, scenario_name, cfg, sample, data_dir, output_d
 def auto_detect_saved_json_files(explicit_results_json):
     """Auto-detects saved JSON result files in the current working directory and results/."""
     json_paths = []
+    seen = set()
+
+    def add(path):
+        # Compare real paths: "x.json" and "./x.json" are the same file, and
+        # loading it twice doubles every row (and then writes that back).
+        real = os.path.realpath(path)
+        if real not in seen:
+            seen.add(real)
+            json_paths.append(path)
+
     if explicit_results_json and os.path.exists(explicit_results_json):
-        json_paths.append(explicit_results_json)
+        add(explicit_results_json)
 
     search_dirs = [".", "results"]
     for d in search_dirs:
@@ -471,8 +481,7 @@ def auto_detect_saved_json_files(explicit_results_json):
             for fname in os.listdir(d):
                 if fname.endswith(".json") and not fname.endswith(".decoders.json"):
                     full_p = os.path.join(d, fname)
-                    if full_p not in json_paths:
-                        json_paths.append(full_p)
+                    add(full_p)
     return json_paths
 
 
@@ -614,6 +623,18 @@ def drop_stale_clip_rows(rows, stale_clips, replaced=None):
             and r.get("filename") not in replaced]
 
 
+def save_decoder_results(results_json, decoder_results, robustness_results):
+    """Atomically write the sibling decoders file (temp + rename, so a crash
+    mid-dump can't truncate the previous good copy)."""
+    path = f"{results_json}.decoders.json"
+    tmp = f"{path}.tmp{os.getpid()}"
+    with open(tmp, "w") as f:
+        json.dump({"decoder_results": decoder_results,
+                   "decoder_robustness_results": robustness_results}, f, indent=2)
+    os.replace(tmp, path)
+    return path
+
+
 def load_all_saved_results(json_paths):
     """Loads and aggregates encoder, decoder, and robustness results from JSON files."""
     loaded_encoders = []
@@ -680,8 +701,10 @@ def main():
     parser.add_argument("--faad-bin", action="append", help="Path to faad binary")
     parser.add_argument("--faad-lib", action="append", help="Path to libfaad library override")
     parser.add_argument("--faad-bin-version", action="append", help="Explicit version string for faad binary")
+    parser.add_argument("--xaac-enc-bin", action="append", help="Path to xaacenc (Ittiam libxaac) encoder binary")
     parser.add_argument("--helix-bin", action="append", help="Path to Helix AAC decoder binary")
     parser.add_argument("--fdkdec-bin", action="append", help="Path to fdkdec (libfdk-aac) decoder binary")
+    parser.add_argument("--xaac-dec-bin", action="append", help="Path to xaacdec (Ittiam libxaac) decoder binary")
     parser.add_argument("--ffmpeg-bin", help="Path to ffmpeg binary")
     parser.add_argument("--afconvert-bin", help="Path to afconvert binary (macOS)")
     parser.add_argument("--opusenc-bin", help="Path to opusenc binary")
@@ -754,6 +777,13 @@ def main():
 
     if run_encoders:
         encoders = detect_encoders(args)
+        # CBR wherever the encoder offers it, so "bitrate" means the same thing
+        # across the field; set here so the capability probe and the real
+        # encode build the same command. faac defaults to ABR and older builds
+        # lack --cbr. (exhale has no rate control beyond its presets.)
+        for e in encoders:
+            if isinstance(e, FAACEncoder) and e.supports_cbr:
+                e.default_rate_control = "cbr"
         if not encoders:
             print("No encoders detected!")
             if not run_decoders:
@@ -1016,6 +1046,10 @@ def main():
                     else:
                         print(f"  Decoder tasks for {decoder.name} satisfied from cache/reuse.")
 
+            # Checkpoint before the (long, fragile) timing pass so a crash there
+            # cannot discard the decode/MOS work; --resume reloads this file.
+            save_decoder_results(args.results_json, decoder_results, decoder_robustness_results)
+
             if args.speed_iterations == 0:
                 for row in decoder_results:
                     for key in ("speed_best_ms", "speed_median_ms", "speed_timing", "speed_protocol"):
@@ -1137,12 +1171,7 @@ def main():
     # external consumers. Persist decoder data to a sibling file instead of
     # reshaping args.results_json.
     if run_decoders and decoders:
-        decoders_json_path = f"{args.results_json}.decoders.json"
-        with open(decoders_json_path, "w") as f:
-            json.dump({
-                "decoder_results": decoder_results,
-                "decoder_robustness_results": decoder_robustness_results,
-            }, f, indent=2)
+        decoders_json_path = save_decoder_results(args.results_json, decoder_results, decoder_robustness_results)
         print(f"==> Decoder results saved to {decoders_json_path}")
 
     # Muxer benchmark: times faam vs ffmpeg vs MP4Box on the largest ADTS
